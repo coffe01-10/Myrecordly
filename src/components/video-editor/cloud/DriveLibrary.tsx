@@ -273,6 +273,14 @@ export function DriveLibrary({ timelineTarget }: { timelineTarget?: CloudTimelin
 					</div>
 				)}
 			</div>
+			{drive.status.connected && (
+				<p className="mb-4 text-xs text-muted-foreground">
+					{t(
+						"editor.drive.scopeNotice",
+						"Only files authorized for this app in the Recordly folder are shown here.",
+					)}
+				</p>
+			)}
 			{(error || drive.driveError || importer.error) && (
 				<p role="alert" className="mb-4 text-sm text-danger">
 					{error || drive.driveError || importer.error}

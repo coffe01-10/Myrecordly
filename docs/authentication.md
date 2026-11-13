@@ -2,13 +2,17 @@
 
 Recording and editing work locally without an account or database. The account dialog manages provider connections rather than a Recordly/Supabase identity.
 
-Choose **Browse files** beside an authorized OneDrive, Dropbox, or Google Drive account to access its files, import footage, or add videos to the current timeline directly from the account dialog. Newly connected OneDrive and Dropbox accounts open their file browser automatically.
+Choose **Browse files** beside an authorized OneDrive, Dropbox, or Google Drive account to access its files, import footage, or add videos to the current timeline directly from the account dialog. Newly authorized direct connections open their file browser automatically.
 
 - **OneDrive and Dropbox:** browser OAuth through the bundled rclone runtime. Browse, upload, download, and export finished videos from Recordly.
 - **Aliyun, Baidu, Quark, and 123:** official website windows with separate persistent sessions. Complete the provider’s own login and manage files there. A saved website session is not presented as verified API authorization. Website restrictions and verification prompts remain under the provider’s control.
 - **Google Drive:** the publisher bundles the desktop OAuth configuration. Users do not register an API application or import JSON. Builds without publisher configuration explain the limitation while other providers remain available.
 
 Provider buttons reopen an existing website session. Use Add separate website session for another independent login; a new session is saved only after its page loads. Connections can be renamed. Removing a local connection clears only this app’s session, not cloud files or the system browser’s session. Revoke server-side grants from the provider’s account settings.
+
+Website login and preview popups retain their opener and use the same isolated account session. Dropbox browses the account root, including team folders and personal folders for business accounts; personal accounts still show their own files.
+
+Google Drive uses `drive.file` authorization. Its file browser currently shows only files in the Recordly folder authorized for this app. Signing in does not grant access to the entire Drive, and other existing footage does not appear automatically.
 
 Direct exports save to a `Recordly` folder. Uploading updates a same-name file.
 

@@ -71,11 +71,17 @@ export class CloudStorage {
 				}
 			}
 		}
-		this.password = randomBytes(32).toString("base64url");
 		this.sessionOnly = !encrypted;
 		if (!encrypted) this.config = path.join(this.directory, `session-${randomUUID()}.conf`);
 		try {
-			await fs.writeFile(this.config, "", { mode: 0o600 });
+			await fs.writeFile(this.config, "", { mode: 0o600, flag: "wx" });
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			this.keyUnavailable = true;
+			throw new Error("网盘密钥缺失。已有配置已保留，请恢复密钥或移除直连账号后重新登录。");
+		}
+		this.password = randomBytes(32).toString("base64url");
+		try {
 			await this.command(
 				["config", "encryption", "set"],
 				undefined,
@@ -87,6 +93,7 @@ export class CloudStorage {
 				});
 		} catch (error) {
 			this.password = "";
+			await fs.rm(this.config, { force: true });
 			throw error;
 		}
 	}
@@ -215,9 +222,11 @@ export class CloudStorage {
 				mode: "oauth",
 				connectedAt: new Date().toISOString(),
 			};
+			let configuring = false;
 			try {
 				await this.unlock();
 				if (this.loginCanceled) throw new Error("操作已取消");
+				configuring = true;
 				await configureRemote(
 					(args) => {
 						if (this.loginCanceled) throw new Error("操作已取消");
@@ -237,7 +246,8 @@ export class CloudStorage {
 				await this.save();
 				return account;
 			} catch (error) {
-				await this.command(["config", "delete", account.id]).catch(() => undefined);
+				if (configuring)
+					await this.command(["config", "delete", account.id]).catch(() => undefined);
 				throw error;
 			} finally {
 				this.authorizing = undefined;
@@ -282,15 +292,20 @@ export class CloudStorage {
 		if (!account) throw new Error("网盘账号已移除，请重新选择");
 		return account;
 	}
-	private remote(id: string, relative: string) {
-		return `${id}:${path.posix.normalize(`/${relative}`).slice(1)}`;
+	private remote(account: CloudAccount, relative: string) {
+		// Dropbox's leading slash selects the account root, including team folders.
+		const root = account.provider === "dropbox" ? "/" : "";
+		return `${account.id}:${root}${path.posix.normalize(`/${relative}`).slice(1)}`;
 	}
 	async list(id: string, directory: string): Promise<CloudEntry[]> {
 		return this.ordered(async () => {
-			await this.getAccount(id);
+			const account = await this.getAccount(id);
 			await this.unlock();
 			return JSON.parse(
-				await this.command(["lsjson", this.remote(id, directory), "--max-depth", "1"], id),
+				await this.command(
+					["lsjson", this.remote(account, directory), "--max-depth", "1"],
+					id,
+				),
 			);
 		});
 	}
@@ -307,9 +322,9 @@ export class CloudStorage {
 		try {
 			return await this.ordered(async () => {
 				controller.signal.throwIfAborted();
-				await this.getAccount(id);
+				const account = await this.getAccount(id);
 				await this.unlock();
-				const remote = this.remote(id, remotePath);
+				const remote = this.remote(account, remotePath);
 				await this.command(
 					["copyto", ...(upload ? [localPath, remote] : [remote, localPath])],
 					operationId,

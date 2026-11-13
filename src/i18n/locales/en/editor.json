@@ -34,6 +34,7 @@
 		"subtitle": "Your recordings, in your own Drive.",
 		"disconnect": "Disconnect",
 		"openDrive": "Open in Drive",
+		"scopeNotice": "Only files authorized for this app in the Recordly folder are shown here.",
 		"connectTitle": "Connect your Google Drive",
 		"connectDescription": "Save exports in a Recordly folder, organize files and choose who can view or edit them. Files stay private until you share them.",
 		"connect": "Sign in with Google and connect Drive",

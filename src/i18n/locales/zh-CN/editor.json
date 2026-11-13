@@ -34,6 +34,7 @@
 		"subtitle": "你的录制，存进自己的云端硬盘。",
 		"disconnect": "断开连接",
 		"openDrive": "在 Drive 中打开",
+		"scopeNotice": "当前仅显示 Recordly 文件夹中已授权给应用的文件。",
 		"connectTitle": "连接你的 Google Drive",
 		"connectDescription": "将成片保存到 Recordly 专用文件夹，整理文件，并决定谁能查看或编辑。文件默认私有，由你决定是否分享。",
 		"connect": "使用 Google 登录并连接 Drive",

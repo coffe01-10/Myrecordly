@@ -56,6 +56,27 @@ it("clears authorizing after a missing runtime so another provider can still be 
 	expect((await storage.connectWeb("quark", async () => {})).mode).toBe("web");
 });
 
+it("preserves an existing config when its key is missing until the last direct account is explicitly removed", async () => {
+	const dir = path.join(fixture.root, "cloud-storage");
+	const config = path.join(dir, "accounts.conf");
+	await fs.mkdir(dir);
+	await fs.writeFile(config, "RCLONE_ENCRYPT_V0:original encrypted data");
+	await fs.writeFile(
+		path.join(dir, "accounts.json"),
+		JSON.stringify([
+			{ id: "old", mode: "oauth", provider: "onedrive" },
+			{ id: "other", mode: "oauth", provider: "dropbox" },
+		]),
+	);
+	const storage = new CloudStorage(() => {});
+	await expect(storage.connect("dropbox")).rejects.toThrow("密钥缺失");
+	await storage.remove("old");
+	expect(await fs.readFile(config, "utf8")).toBe("RCLONE_ENCRYPT_V0:original encrypted data");
+	expect(existsSync(path.join(dir, "key.bin"))).toBe(false);
+	await storage.remove("other");
+	expect(existsSync(config)).toBe(false);
+});
+
 it.skipIf(!existsSync(cloudRuntimePath()))(
 	"uses the real runtime with encrypted config for listing, uploading and account removal",
 	async () => {

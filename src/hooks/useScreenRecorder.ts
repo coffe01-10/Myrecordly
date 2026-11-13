@@ -1,4 +1,5 @@
 import { fixWebmDuration } from "@fix-webm-duration/fix";
+import { createBrowserRecordingWriter } from "./browserRecordingWriter";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "@/components/ui/toast";
 import { useScopedT } from "@/contexts/I18nContext";
@@ -395,7 +396,7 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 	const microphoneStream = useRef<MediaStream | null>(null);
 	const webcamStream = useRef<MediaStream | null>(null);
 	const mixingContext = useRef<AudioContext | null>(null);
-	const chunks = useRef<Blob[]>([]);
+	const browserWriter = useRef<ReturnType<typeof createBrowserRecordingWriter> | null>(null);
 	const webcamChunks = useRef<Blob[]>([]);
 	const startTime = useRef<number>(0);
 	const webcamStartTime = useRef<number | null>(null);
@@ -2228,7 +2229,6 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 				)} Mbps`,
 			);
 
-			chunks.current = [];
 			const hasAudio = stream.current.getAudioTracks().length > 0;
 			const audioBitsPerSecond = hasAudio
 				? systemAudioIncluded
@@ -2245,36 +2245,26 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 			);
 
 			mediaRecorder.current = recorder;
+			const writer = createBrowserRecordingWriter(
+				window.electronAPI,
+				recordingSessionTimestamp.current ?? Date.now(),
+				() => {
+					if (recorder.state !== "inactive") stopRecording.current();
+				},
+			);
+			browserWriter.current = writer;
 			recorder.ondataavailable = (event) => {
-				if (event.data && event.data.size > 0) chunks.current.push(event.data);
+				writer.append(event.data, recorder.mimeType || event.data.type || mimeType || "");
 			};
 			recorder.onstop = async () => {
 				cleanupCapturedMedia();
-				if (chunks.current.length === 0) {
-					setFinalizing(false);
-					return;
-				}
-
-				const duration = getRecordingDurationMs(Date.now());
-				const recordedChunks = chunks.current;
-				const recordingBlobType = recorder.mimeType || mimeType;
-				const buggyBlob = new Blob(
-					recordedChunks,
-					recordingBlobType ? { type: recordingBlobType } : undefined,
-				);
-				chunks.current = [];
-				const timestamp = recordingSessionTimestamp.current ?? Date.now();
-				const videoFileName = `${RECORDING_FILE_PREFIX}${timestamp}${getVideoExtensionForMimeType(recordingBlobType)}`;
-
+				if (browserWriter.current === writer) browserWriter.current = null;
 				try {
-					const videoBlob = isWebmMimeType(recordingBlobType)
-						? await fixWebmDuration(buggyBlob, duration)
-						: buggyBlob;
-					const arrayBuffer = await videoBlob.arrayBuffer();
-					const videoResult = await window.electronAPI.storeRecordedVideo(
-						arrayBuffer,
-						videoFileName,
-					);
+					const videoResult = await writer.finish();
+					if (!videoResult) {
+						setFinalizing(false);
+						return;
+					}
 					if (!videoResult.success) {
 						console.error("Failed to store video:", videoResult.message);
 						await notifyRecordingFinalizationFailure(
@@ -2502,7 +2492,7 @@ export function useScreenRecorder(): UseScreenRecorderReturn {
 		}
 
 		if (mediaRecorder.current) {
-			chunks.current = [];
+			browserWriter.current?.discard();
 			cleanupCapturedMedia();
 			if (mediaRecorder.current.state !== "inactive") {
 				mediaRecorder.current.stop();

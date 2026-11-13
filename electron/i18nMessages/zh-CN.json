@@ -138,6 +138,8 @@
 		"failedToSaveExportedVideo": "无法保存导出的视频",
 		"failedToWriteExportedVideo": "无法写入导出的视频",
 		"projectSavedSuccessfully": "项目已成功保存",
+		"savedWithoutCover": "项目已保存，但封面未能更新。",
+		"savedWithoutHistory": "项目已保存，但最近项目列表未能更新。",
 		"saveProjectCanceled": "已取消保存项目",
 		"failedToSaveProjectFile": "无法保存项目文件",
 		"projectNameRequired": "需要填写项目名称",

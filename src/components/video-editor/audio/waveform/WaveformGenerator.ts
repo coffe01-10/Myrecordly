@@ -15,7 +15,7 @@ export class WaveformGenerator {
 	private workerRequestSeq = 0;
 	private workerResolvers = new Map<
 		number,
-		{ resolve: (peaks: Float32Array) => void; reject: (err: Error) => void }
+		{ resolve: (data: AudioPeaksData | null) => void; reject: (err: Error) => void }
 	>();
 
 	constructor() {
@@ -28,16 +28,23 @@ export class WaveformGenerator {
 
 		this.worker.addEventListener(
 			"message",
-			(event: MessageEvent<{ requestId: number; peaks?: Float32Array; error?: string }>) => {
-				const { requestId, peaks, error } = event.data;
+			(
+				event: MessageEvent<{
+					requestId: number;
+					peaks?: Float32Array;
+					durationMs: number;
+					error?: string;
+				}>,
+			) => {
+				const { requestId, peaks, durationMs, error } = event.data;
 				const resolver = this.workerResolvers.get(requestId);
 				if (!resolver) return;
 
 				this.workerResolvers.delete(requestId);
 				if (error) {
 					resolver.reject(new Error(error));
-				} else if (peaks) {
-					resolver.resolve(peaks);
+				} else {
+					resolver.resolve(peaks ? { peaks, durationMs } : null);
 				}
 			},
 		);
@@ -54,10 +61,11 @@ export class WaveformGenerator {
 		});
 	}
 
-	private computePeaksWithWorker(
-		channels: Float32Array[],
-		samples: number,
-	): Promise<Float32Array> {
+	private runWorker(
+		input:
+			| { url: string; samples: number }
+			| { channels: Float32Array[]; samples: number; durationMs: number },
+	): Promise<AudioPeaksData | null> {
 		return new Promise((resolve, reject) => {
 			const requestId = ++this.workerRequestSeq;
 			this.workerResolvers.set(requestId, { resolve, reject });
@@ -65,12 +73,31 @@ export class WaveformGenerator {
 			this.worker.postMessage(
 				{
 					requestId,
-					channels,
-					samples,
+					...input,
 				},
-				channels.map((c) => c.buffer),
+				"channels" in input ? input.channels.map((c) => c.buffer) : [],
 			);
 		});
+	}
+
+	private async decodeWithWebAudio(url: string, peakCount: number) {
+		const response = await fetch(url);
+		if (!response.ok) throw new Error(`Failed to load media: ${response.status}`);
+		const decoded = await this.audioContext.decodeAudioData(await response.arrayBuffer());
+		const samples = Math.min(
+			MAX_WAVEFORM_PEAKS,
+			Math.max(peakCount, Math.floor(decoded.duration * 500)),
+		);
+		const channels = Array.from({ length: decoded.numberOfChannels }, (_, i) =>
+			decoded.getChannelData(i).slice(),
+		);
+		const result = await this.runWorker({
+			channels,
+			samples,
+			durationMs: decoded.duration * 1000,
+		});
+		if (!result) throw new Error("Waveform worker returned no peaks");
+		return result;
 	}
 
 	public async generate(
@@ -88,26 +115,14 @@ export class WaveformGenerator {
 		if (inflight) return inflight;
 
 		const request = (async () => {
-			const response = await fetch(url);
-			if (!response.ok) {
-				throw new Error(`Failed to load media: ${response.status}`);
-			}
-
-			const arrayBuffer = await response.arrayBuffer();
-			const decoded = await this.audioContext.decodeAudioData(arrayBuffer);
-			const adaptivePeakCount = Math.max(peakCount, Math.floor(decoded.duration * 500));
-			const boundedPeakCount = Math.min(adaptivePeakCount, MAX_WAVEFORM_PEAKS);
-			const channels: Float32Array[] = [];
-			for (let i = 0; i < decoded.numberOfChannels; i++) {
-				// We slice to transfer the underlying buffer to the worker
-				channels.push(decoded.getChannelData(i).slice());
-			}
-
-			const peaks = await this.computePeaksWithWorker(channels, boundedPeakCount);
+			const result =
+				(await this.runWorker({ url, samples: peakCount })) ??
+				(await this.decodeWithWebAudio(url, peakCount));
+			const { peaks } = result;
 
 			// Robust Normalization: Use 99.5th percentile to avoid being squashed by a single loud spike/pop
 			let max = 0;
-			const sortedPeaks = [...peaks].sort((a, b) => a - b);
+			const sortedPeaks = peaks.slice().sort();
 			const percentileIndex = Math.floor(sortedPeaks.length * 0.995);
 			const robustMax = sortedPeaks[percentileIndex] || 0;
 
@@ -126,10 +141,6 @@ export class WaveformGenerator {
 				}
 			}
 
-			const result: AudioPeaksData = {
-				peaks,
-				durationMs: decoded.duration * 1000,
-			};
 			this.peaksCache.setIfCurrent(cacheScope, cacheKey, result);
 			this.pending.delete(cacheKey);
 			return result;

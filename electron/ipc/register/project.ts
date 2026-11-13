@@ -23,10 +23,10 @@ import {
 	rememberRecentProject,
 	replaceApprovedSessionLocalReadPaths,
 	resolveApprovedLocalMediaPath,
-	saveProjectThumbnail,
 	saveRecentProjectPaths,
 } from "../project/manager";
 import { persistRecentMetadata } from "../project/recentMetadata";
+import { updateSavedProjectMetadata } from "../project/saveMetadata";
 import { renameLibraryProject } from "../project/renameLibraryProject";
 import { persistRecordingSessionManifest, resolveRecordingSession } from "../project/session";
 import { trashLibraryProjects } from "../project/trashProjects";
@@ -492,10 +492,13 @@ export function registerProjectHandlers() {
 						JSON.stringify(preparedProject.projectData, null, 2),
 					);
 					setCurrentProjectPath(trustedExistingProjectPath);
-					await saveProjectThumbnail(trustedExistingProjectPath, thumbnailDataUrl);
-					await rememberRecentProject(trustedExistingProjectPath);
+					const warning = await updateSavedProjectMetadata(
+						trustedExistingProjectPath,
+						thumbnailDataUrl,
+					);
 					return {
 						success: true,
+						warning,
 						path: trustedExistingProjectPath,
 						projectId: preparedProject.projectId,
 						message: t("error.projectSavedSuccessfully", "Project saved successfully"),
@@ -541,12 +544,12 @@ export function registerProjectHandlers() {
 					JSON.stringify(preparedProject.projectData, null, 2),
 				);
 				setCurrentProjectPath(result.filePath);
-				await saveProjectThumbnail(result.filePath, thumbnailDataUrl);
-				await rememberRecentProject(result.filePath);
+				const warning = await updateSavedProjectMetadata(result.filePath, thumbnailDataUrl);
 
 				return {
 					success: true,
 					path: result.filePath,
+					warning,
 					projectId: preparedProject.projectId,
 					message: t("error.projectSavedSuccessfully", "Project saved successfully"),
 				};
@@ -620,10 +623,9 @@ export function registerProjectHandlers() {
 					targetProjectPath,
 					JSON.stringify(preparedProject.projectData, null, 2),
 				);
-				await saveProjectThumbnail(targetProjectPath, thumbnailDataUrl);
-				await rememberRecentProject(targetProjectPath);
-
-				if (namedSaveMode === "rename" && activeProjectPath && isSavingToDifferentPath) {
+				const renamed =
+					namedSaveMode === "rename" && activeProjectPath && isSavingToDifferentPath;
+				if (renamed) {
 					await fs
 						.unlink(activeProjectPath)
 						.catch((unlinkError: NodeJS.ErrnoException) => {
@@ -637,23 +639,32 @@ export function registerProjectHandlers() {
 					await fs
 						.rm(getProjectBackupPath(activeProjectPath), { force: true })
 						.catch(() => undefined);
-
-					const recentProjectPaths = await loadRecentProjectPaths();
-					const filteredRecentProjectPaths: string[] = [];
-					for (const recentProjectPath of recentProjectPaths) {
-						const recentResolvedPath = await resolveComparablePath(recentProjectPath);
-						if (recentResolvedPath !== activeResolvedPath) {
-							filteredRecentProjectPaths.push(recentProjectPath);
-						}
-					}
-					await saveRecentProjectPaths(filteredRecentProjectPaths);
 				}
+				const warning = await updateSavedProjectMetadata(
+					targetProjectPath,
+					thumbnailDataUrl,
+					async () => {
+						await rememberRecentProject(targetProjectPath);
+						if (!renamed) return;
+						const recentProjectPaths = await loadRecentProjectPaths();
+						const filteredRecentProjectPaths: string[] = [];
+						for (const recentProjectPath of recentProjectPaths) {
+							const recentResolvedPath =
+								await resolveComparablePath(recentProjectPath);
+							if (recentResolvedPath !== activeResolvedPath) {
+								filteredRecentProjectPaths.push(recentProjectPath);
+							}
+						}
+						await saveRecentProjectPaths(filteredRecentProjectPaths);
+					},
+				);
 
 				setCurrentProjectPath(targetProjectPath);
 
 				return {
 					success: true,
 					path: targetProjectPath,
+					warning,
 					projectId: preparedProject.projectId,
 					message: t("error.projectSavedSuccessfully", "Project saved successfully"),
 				};
@@ -752,12 +763,7 @@ export function registerProjectHandlers() {
 					t("project.untitled", "Untitled Project"),
 				);
 				setCurrentProjectPath(target);
-				const warning = await persistRecentMetadata(() => rememberRecentProject(target));
-				try {
-					await saveProjectThumbnail(target, thumbnailDataUrl);
-				} catch (error) {
-					console.warn("Could not save project thumbnail", error);
-				}
+				const warning = await updateSavedProjectMetadata(target, thumbnailDataUrl);
 				return { success: true, path: target, projectId: prepared.projectId, warning };
 			} catch (error) {
 				return { success: false, message: String(error) };

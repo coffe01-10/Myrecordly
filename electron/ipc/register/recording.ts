@@ -73,6 +73,8 @@ import {
 	waitForNativeCaptureStop,
 } from "../recording/mac";
 import { resolveRecordedVideoStoragePath } from "../recording/storagePath";
+import { openBrowserRecording } from "../recording/browserStream";
+import { randomUUID } from "node:crypto";
 import {
 	attachWindowsCaptureLifecycle,
 	isNativeWindowsCaptureAvailable,
@@ -1927,6 +1929,54 @@ export function registerRecordingHandlers(
 		},
 	);
 
+	const browserRecordings = new Map<
+		string,
+		{
+			owner: number;
+			stream: ReturnType<typeof openBrowserRecording>;
+			release: () => void;
+		}
+	>();
+	ipcMain.handle("begin-browser-recording", async ({ sender }, fileName: string) => {
+		const destination = resolveRecordedVideoStoragePath(await getRecordingsDir(), fileName);
+		if (sender.isDestroyed()) throw new Error("Recording window closed");
+		const stream = openBrowserRecording(getFfmpegBinaryPath(), destination);
+		const id = randomUUID();
+		const abandoned = () => {
+			release();
+			void stream.discard().catch(console.warn);
+		};
+		const release = () => {
+			sender.removeListener("destroyed", abandoned);
+			sender.removeListener("render-process-gone", abandoned);
+			browserRecordings.delete(id);
+		};
+		sender.once("destroyed", abandoned);
+		sender.once("render-process-gone", abandoned);
+		browserRecordings.set(id, { owner: sender.id, stream, release });
+		return id;
+	});
+	ipcMain.handle(
+		"append-browser-recording",
+		async ({ sender }, id: string, data: ArrayBuffer) => {
+			const recording = browserRecordings.get(id);
+			if (!recording || recording.owner !== sender.id)
+				throw new Error("Recording is no longer open");
+			await recording.stream.append(data);
+		},
+	);
+	ipcMain.handle("end-browser-recording", async ({ sender }, id: string, discard: boolean) => {
+		const recording = browserRecordings.get(id);
+		if (!recording || recording.owner !== sender.id)
+			throw new Error("Recording is no longer open");
+		recording.release();
+		try {
+			if (!discard) return await finalizeStoredVideo(await recording.stream.finish());
+			return { success: true };
+		} finally {
+			await recording.stream.discard();
+		}
+	});
 	ipcMain.handle("store-recorded-video", async (_, videoData: ArrayBuffer, fileName: unknown) => {
 		try {
 			const recordingsDir = await getRecordingsDir();

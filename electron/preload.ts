@@ -594,6 +594,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	stopFfmpegRecording: () => {
 		return ipcRenderer.invoke("stop-ffmpeg-recording");
 	},
+	beginBrowserRecording: (fileName: string) =>
+		ipcRenderer.invoke("begin-browser-recording", fileName),
+	appendBrowserRecording: (id: string, chunk: ArrayBuffer) =>
+		ipcRenderer.invoke("append-browser-recording", id, chunk),
+	endBrowserRecording: (id: string, discard: boolean) =>
+		ipcRenderer.invoke("end-browser-recording", id, discard),
 	storeRecordedVideo: (videoData: ArrayBuffer, fileName: string) => {
 		return ipcRenderer.invoke("store-recorded-video", videoData, fileName);
 	},

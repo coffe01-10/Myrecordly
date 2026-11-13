@@ -317,6 +317,12 @@ interface Window {
 			message?: string;
 			error?: string;
 		}>;
+		beginBrowserRecording: (fileName: string) => Promise<string>;
+		appendBrowserRecording: (id: string, chunk: ArrayBuffer) => Promise<void>;
+		endBrowserRecording: (
+			id: string,
+			discard: boolean,
+		) => Promise<{ success: boolean; path?: string; message?: string }>;
 		storeRecordedVideo: (
 			videoData: ArrayBuffer,
 			fileName: string,
@@ -818,6 +824,7 @@ interface Window {
 			success: boolean;
 			path?: string;
 			projectId?: string;
+			warning?: string;
 			message?: string;
 			canceled?: boolean;
 			error?: string;
@@ -831,6 +838,7 @@ interface Window {
 			success: boolean;
 			path?: string;
 			projectId?: string;
+			warning?: string;
 			message?: string;
 			canceled?: boolean;
 			error?: string;
@@ -864,6 +872,7 @@ interface Window {
 			success: boolean;
 			path?: string;
 			projectId?: string;
+			warning?: string;
 			message?: string;
 			canceled?: boolean;
 		}>;

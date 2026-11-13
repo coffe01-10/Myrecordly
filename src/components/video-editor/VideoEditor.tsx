@@ -260,7 +260,6 @@ export default function VideoEditor() {
 		applySessionPresentation,
 		refreshProjectLibrary,
 		captureProjectThumbnail,
-		remountPreview,
 	});
 	const {
 		snapshot: { currentSourcePath },

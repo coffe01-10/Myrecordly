@@ -141,7 +141,6 @@ export async function importRecording(
 		const baseMeta = await probe(normalizedBase, signal);
 		const newMeta = await probe(normalizedNew, signal);
 		await fs.writeFile(path.join(work, "list.txt"), "file 'base.mkv'\nfile 'new.mkv'\n");
-		const combined = path.join(work, "combined.mkv");
 		await ffmpeg(
 			[
 				"-f",
@@ -150,18 +149,6 @@ export async function importRecording(
 				"1",
 				"-i",
 				path.join(work, "list.txt"),
-				"-map",
-				"0",
-				"-c",
-				"copy",
-				combined,
-			],
-			signal,
-		);
-		await ffmpeg(
-			[
-				"-i",
-				combined,
 				"-filter_complex",
 				"[0:a:0][0:a:1]amix=inputs=2:normalize=0[mix]",
 				"-map",
@@ -205,8 +192,8 @@ export async function importRecording(
 				/* Recording may not contain cursor telemetry. */
 			}
 			const scale = Math.min(format.width / meta.width, format.height / meta.height);
-			samples.push(
-				...points.map((point) => ({
+			for (const point of points) {
+				samples.push({
 					...point,
 					timeMs: point.timeMs + offset,
 					cx:
@@ -216,8 +203,8 @@ export async function importRecording(
 						(point.cy * meta.height * scale +
 							(format.height - meta.height * scale) / 2) /
 						format.height,
-				})),
-			);
+				});
+			}
 		}
 		await writeCursorTelemetry(output, samples);
 		const webcam = await composeSequenceWebcam(

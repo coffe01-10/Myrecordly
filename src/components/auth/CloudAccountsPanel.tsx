@@ -97,9 +97,13 @@ export function CloudAccountsPanel({
 						variant="secondary"
 						disabled={Boolean(busy) || Boolean(cloud.authorizing) || google.authorizing}
 						onClick={() =>
-							void run("google", () =>
-								google.user ? signOutGoogleDesktop() : signInGoogleDesktop(),
-							)
+							void run("google", async () => {
+								if (google.user) await signOutGoogleDesktop();
+								else {
+									await signInGoogleDesktop();
+									onSelectGoogle?.();
+								}
+							})
 						}
 					>
 						{google.user

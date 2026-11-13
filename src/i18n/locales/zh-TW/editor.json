@@ -4,6 +4,7 @@
 		"subtitle": "你的錄製，存進自己的雲端硬碟。",
 		"disconnect": "中斷連線",
 		"openDrive": "在 Drive 中開啟",
+		"scopeNotice": "目前僅顯示 Recordly 資料夾中已授權給應用程式的檔案。",
 		"connectTitle": "連結你的 Google Drive",
 		"connectDescription": "將成片儲存到 Recordly 專用資料夾，整理檔案，並決定誰能檢視或編輯。檔案預設為私人，由你決定是否分享。",
 		"connect": "使用 Google 登入並連結 Drive",

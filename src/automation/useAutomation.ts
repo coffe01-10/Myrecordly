@@ -137,7 +137,6 @@ export function useAutomation(input: Input) {
 							controller.hasUnsavedChanges &&
 							!(await controller.saveActions.saveProject(false, {
 								silent: true,
-								remountPreviewAfterSave: false,
 							}))
 						)
 							throw new Error(

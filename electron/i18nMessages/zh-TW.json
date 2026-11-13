@@ -138,6 +138,8 @@
 		"failedToSaveExportedVideo": "無法儲存匯出的影片",
 		"failedToWriteExportedVideo": "無法寫入匯出的影片",
 		"projectSavedSuccessfully": "專案已成功儲存",
+		"savedWithoutCover": "專案已儲存，但封面未能更新。",
+		"savedWithoutHistory": "專案已儲存，但最近專案清單未能更新。",
 		"saveProjectCanceled": "已取消儲存專案",
 		"failedToSaveProjectFile": "無法儲存專案檔案",
 		"projectNameRequired": "需要填寫專案名稱",

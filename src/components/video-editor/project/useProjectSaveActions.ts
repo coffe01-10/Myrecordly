@@ -11,7 +11,6 @@ const PROJECT_AUTOSAVE_DELAY_MS = 500;
 
 type SaveProjectOptions = {
 	silent?: boolean;
-	remountPreviewAfterSave?: boolean;
 	refreshLibraryAfterSave?: boolean;
 	captureThumbnail?: boolean;
 };
@@ -29,7 +28,6 @@ type UseProjectSaveActionsInput = {
 	resolveProjectSaveDialog: (saved: boolean) => void;
 	captureProjectThumbnail: () => Promise<string | null>;
 	refreshProjectLibrary: () => Promise<void>;
-	remountPreview: () => void;
 };
 
 export function useProjectSaveActions({
@@ -45,9 +43,16 @@ export function useProjectSaveActions({
 	resolveProjectSaveDialog,
 	captureProjectThumbnail,
 	refreshProjectLibrary,
-	remountPreview,
 }: UseProjectSaveActionsInput) {
 	const { t } = useI18n();
+	const captureCover = useCallback(async () => {
+		try {
+			return await captureProjectThumbnail();
+		} catch (error) {
+			console.warn("Unable to capture project cover", error);
+			return null;
+		}
+	}, [captureProjectThumbnail]);
 	const {
 		currentProjectPath,
 		lastSavedSnapshot,
@@ -120,7 +125,6 @@ export function useProjectSaveActions({
 
 				const captureThumbnail = options?.captureThumbnail ?? true;
 				const refreshLibrary = options?.refreshLibraryAfterSave ?? true;
-				const remount = options?.remountPreviewAfterSave ?? true;
 				try {
 					const projectData =
 						currentProjectSnapshot?.videoPath === currentSourcePath
@@ -139,9 +143,7 @@ export function useProjectSaveActions({
 						? undefined
 						: (activePathRef.current ?? undefined);
 
-					const thumbnail = captureThumbnail
-						? ((await captureProjectThumbnail()) ?? undefined)
-						: undefined;
+					const thumbnail = captureThumbnail ? await captureCover() : undefined;
 					const result = !targetPath
 						? await window.electronAPI.createProjectFile(projectData, thumbnail)
 						: await window.electronAPI.saveProjectFile(
@@ -164,6 +166,7 @@ export function useProjectSaveActions({
 					}
 
 					if (activeSourceRef.current !== currentSourcePath) return true;
+					if (result.warning && !options?.silent) toast.warning(result.warning);
 					if (result.path) {
 						activePathRef.current = result.path;
 						setCurrentProjectPath(result.path);
@@ -187,8 +190,6 @@ export function useProjectSaveActions({
 						}),
 					);
 					return false;
-				} finally {
-					if (remount) remountPreview();
 				}
 			});
 		},
@@ -203,9 +204,8 @@ export function useProjectSaveActions({
 			setLastSavedSnapshot,
 			openProjectSaveDialog,
 			projectDisplayName,
-			captureProjectThumbnail,
+			captureCover,
 			refreshProjectLibrary,
-			remountPreview,
 			t,
 		],
 	);
@@ -226,7 +226,6 @@ export function useProjectSaveActions({
 			autosaveTimeoutRef.current = null;
 			void saveProject(false, {
 				silent: true,
-				remountPreviewAfterSave: false,
 				refreshLibraryAfterSave: false,
 				captureThumbnail: false,
 			});
@@ -249,71 +248,67 @@ export function useProjectSaveActions({
 			clearPendingAutosave();
 			return queueSave(async () => {
 				if (activeSourceRef.current !== currentSourcePath) return false;
-				try {
-					const projectData =
-						currentProjectSnapshot?.videoPath === currentSourcePath
-							? currentProjectSnapshot
-							: createProjectData(
-									currentSourcePath,
-									currentPersistedEditorState,
-									lastSavedSnapshot?.projectId ?? null,
-								);
-					const previousPath = activePathRef.current;
-					const result = await window.electronAPI.saveProjectFileNamed(
-						projectData,
-						trimmedName,
-						await captureProjectThumbnail(),
-						mode,
-					);
-					if (result.canceled) {
-						toast.info(t("editor.project.saveCanceled", "Project save canceled"));
-						return false;
-					}
-					if (!result.success) {
-						toast.error(
-							result.message ||
-								t("editor.project.saveFailed", "Failed to save project"),
-						);
-						return false;
-					}
-					if (activeSourceRef.current !== currentSourcePath) return true;
-					if (
-						mode === "rename" &&
-						previousPath &&
-						result.path &&
-						previousPath !== result.path
-					) {
-						try {
-							moveProjectFolderReferences(previousPath, result.path);
-							moveProjectShareLink(previousPath, result.path);
-						} catch {
-							toast.error(
-								t(
-									"editor.project.renamePreferencesFailed",
-									"Project renamed, but library preferences could not be updated",
-								),
+				const projectData =
+					currentProjectSnapshot?.videoPath === currentSourcePath
+						? currentProjectSnapshot
+						: createProjectData(
+								currentSourcePath,
+								currentPersistedEditorState,
+								lastSavedSnapshot?.projectId ?? null,
 							);
-						}
-					}
-					if (result.path) {
-						activePathRef.current = result.path;
-						setCurrentProjectPath(result.path);
-					}
-					setLastSavedSnapshot(
-						cloneStructured(
-							createProjectData(
-								projectData.videoPath,
-								projectData.editor,
-								result.projectId ?? projectData.projectId ?? null,
-							),
-						),
-					);
-					await refreshProjectLibrary();
-
-					return true;
-				} finally {
-					remountPreview();
+				const previousPath = activePathRef.current;
+				const result = await window.electronAPI.saveProjectFileNamed(
+					projectData,
+					trimmedName,
+					await captureCover(),
+					mode,
+				);
+				if (result.canceled) {
+					toast.info(t("editor.project.saveCanceled", "Project save canceled"));
+					return false;
 				}
+				if (!result.success) {
+					toast.error(
+						result.message || t("editor.project.saveFailed", "Failed to save project"),
+					);
+					return false;
+				}
+				if (activeSourceRef.current !== currentSourcePath) return true;
+				if (result.warning) toast.warning(result.warning);
+				if (
+					mode === "rename" &&
+					previousPath &&
+					result.path &&
+					previousPath !== result.path
+				) {
+					try {
+						moveProjectFolderReferences(previousPath, result.path);
+						moveProjectShareLink(previousPath, result.path);
+					} catch {
+						toast.error(
+							t(
+								"editor.project.renamePreferencesFailed",
+								"Project renamed, but library preferences could not be updated",
+							),
+						);
+					}
+				}
+				if (result.path) {
+					activePathRef.current = result.path;
+					setCurrentProjectPath(result.path);
+				}
+				setLastSavedSnapshot(
+					cloneStructured(
+						createProjectData(
+							projectData.videoPath,
+							projectData.editor,
+							result.projectId ?? projectData.projectId ?? null,
+						),
+					),
+				);
+				await refreshProjectLibrary();
+
+				return true;
 			});
 		},
 		[
@@ -325,9 +320,8 @@ export function useProjectSaveActions({
 			lastSavedSnapshot,
 			setCurrentProjectPath,
 			setLastSavedSnapshot,
-			captureProjectThumbnail,
+			captureCover,
 			refreshProjectLibrary,
-			remountPreview,
 			t,
 		],
 	);

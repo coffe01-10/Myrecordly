@@ -1,8 +1,14 @@
-type WaveformWorkerRequest = {
-	requestId: number;
-	channels: Float32Array[];
-	samples: number;
-};
+import { ALL_FORMATS, Input, UrlSource } from "mediabunny";
+import { readLongTrackPeaks } from "./streamedPeaks";
+
+type WaveformWorkerRequest =
+	| {
+			requestId: number;
+			channels: Float32Array[];
+			durationMs: number;
+			samples: number;
+	  }
+	| { requestId: number; url: string; samples: number };
 
 interface WorkerContext {
 	onmessage: (e: MessageEvent<WaveformWorkerRequest>) => void;
@@ -11,12 +17,42 @@ interface WorkerContext {
 
 const workerScope = self as unknown as WorkerContext;
 
-workerScope.onmessage = (e: MessageEvent<WaveformWorkerRequest>) => {
-	const { requestId, channels, samples } = e.data;
+workerScope.onmessage = async (e: MessageEvent<WaveformWorkerRequest>) => {
+	if ("url" in e.data) {
+		const { requestId, url, samples } = e.data;
+		const input = new Input({
+			formats: ALL_FORMATS,
+			source: new UrlSource(url, {
+				maxCacheSize: 8 * 1024 * 1024,
+				getRetryDelay: () => null,
+			}),
+		});
+		try {
+			// Containers outside the streaming decoder's repertoire still use Web Audio.
+			if (!(await input.getFormat().catch(() => null))) {
+				workerScope.postMessage({ requestId });
+				return;
+			}
+			const result = await readLongTrackPeaks(input, samples);
+			workerScope.postMessage(
+				{ requestId, ...result },
+				result ? [result.peaks.buffer as ArrayBuffer] : [],
+			);
+		} catch (error) {
+			workerScope.postMessage({
+				requestId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		} finally {
+			input.dispose();
+		}
+		return;
+	}
+	const { requestId, channels, samples, durationMs } = e.data;
 
 	if (!channels || channels.length === 0 || samples <= 0) {
 		const empty = new Float32Array(0);
-		workerScope.postMessage({ requestId, peaks: empty }, [empty.buffer]);
+		workerScope.postMessage({ requestId, peaks: empty, durationMs }, [empty.buffer]);
 		return;
 	}
 
@@ -43,7 +79,7 @@ workerScope.onmessage = (e: MessageEvent<WaveformWorkerRequest>) => {
 			result[i] = max;
 		}
 
-		workerScope.postMessage({ requestId, peaks: result }, [result.buffer]);
+		workerScope.postMessage({ requestId, peaks: result, durationMs }, [result.buffer]);
 	} catch (err) {
 		workerScope.postMessage({
 			requestId,

@@ -138,6 +138,8 @@
 		"failedToSaveExportedVideo": "Failed to save exported video",
 		"failedToWriteExportedVideo": "Failed to write exported video",
 		"projectSavedSuccessfully": "Project saved successfully",
+		"savedWithoutCover": "Project saved, but the cover could not be updated.",
+		"savedWithoutHistory": "Project saved, but the recent projects list could not be updated.",
 		"saveProjectCanceled": "Save project canceled",
 		"failedToSaveProjectFile": "Failed to save project file",
 		"projectNameRequired": "Project name is required",

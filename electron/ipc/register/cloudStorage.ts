@@ -4,7 +4,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { CloudStorage } from "../../cloudStorage/runtime";
 import { importCloudVideo } from "../../cloudStorage/importVideo";
-import { cloudWebsiteSession } from "../../cloudStorage/webSessions";
+import { cloudWebsiteSession, configureCloudWebsite } from "../../cloudStorage/webSessions";
 import {
 	cloudProviders,
 	type CloudAccount,
@@ -56,10 +56,7 @@ export function registerCloudStorageHandlers() {
 		};
 		resize();
 		window.on("resize", resize);
-		view.webContents.setWindowOpenHandler(({ url }) => {
-			if (new URL(url).protocol === "https:") void view.webContents.loadURL(url);
-			return { action: "deny" };
-		});
+		configureCloudWebsite(view.webContents);
 		windows.set(account.id, window);
 		window.on("closed", () => {
 			windows.delete(account.id);
