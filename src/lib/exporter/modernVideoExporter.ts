@@ -19,7 +19,10 @@ import type {
 } from "@/components/video-editor/types";
 import { DEFAULT_WEBCAM_ROUNDNESS } from "@/components/video-editor/types";
 import { createCursorFollowCameraState } from "@/components/video-editor/videoPlayback/cursorFollowCamera";
-import { buildNativeCursorAtlas } from "@/components/video-editor/videoPlayback/cursorRenderer";
+import {
+	buildNativeCursorAtlas,
+	type WorkerCursorAssetBundle,
+} from "@/components/video-editor/videoPlayback/cursorRenderer";
 import { getCursorViewportScale } from "@/components/video-editor/videoPlayback/cursorScale";
 import {
 	computePaddedLayout,
@@ -69,6 +72,11 @@ import {
 	INITIAL_FINALIZATION_PROGRESS_STATE,
 	withFinalizationTimeout,
 } from "./finalizationTimeout";
+import {
+	canUseExportWorker,
+	type ExportWorkerController,
+	startExportInWorker,
+} from "./exportWorkerClient";
 import { getLocalFilePath } from "./localMediaSource";
 import { FrameRenderer as ModernFrameRenderer } from "./modernFrameRenderer";
 import {
@@ -93,7 +101,7 @@ import type {
 } from "./types";
 import { ENCODED_H264_COLOR_SPACE_FALLBACK, EXPORT_CANVAS_COLOR_SPACE } from "./videoColorSpace";
 
-interface VideoExporterConfig extends ExportConfig {
+export interface VideoExporterConfig extends ExportConfig {
 	videoUrl: string;
 	wallpaper: string;
 	zoomRegions: ZoomRegion[];
@@ -153,6 +161,22 @@ interface VideoExporterConfig extends ExportConfig {
 	previewHeight?: number;
 	onProgress?: (progress: ExportProgress) => void;
 	preferredEncoderPath?: SupportedMp4EncoderPath | null;
+	/** 是否允许将导出管线迁入 OffscreenCanvas Worker（默认 true；Worker 内部置 false） */
+	useWorker?: boolean;
+	/** 强制渲染器使用 OffscreenCanvas */
+	useOffscreenCanvas?: boolean;
+	/** 主线程预解析的 web-demuxer.wasm 绝对 URL */
+	wasmUrl?: string;
+	/** 主线程预烘培的光标位图包 */
+	preloadedCursorAssets?: WorkerCursorAssetBundle | null;
+	/** 主线程预解码的图片标注位图映射 */
+	preloadedAnnotationBitmaps?: Record<string, ImageBitmap>;
+	/** 主线程预解码的静态壁纸位图 */
+	preloadedWallpaperBitmap?: ImageBitmap | null;
+	/** Worker 内部在缺乏 OfflineAudioContext 时回调主线程渲染编辑后音轨 */
+	workerHostRenderEditedAudio?: (
+		sourceAudioFallbackPaths?: string[],
+	) => Promise<{ editedAudioData: ArrayBuffer; editedAudioMimeType: string | null }>;
 }
 
 interface ExportRuntimeDiagnostics {
@@ -374,12 +398,77 @@ export class ModernVideoExporter {
 	private sourceVideoInfo: DecodedVideoInfo | null = null;
 	private mediaSourceRetryAttempted = false;
 	private runtimeDiagnostics: ExportRuntimeDiagnostics = {};
+	private activeWorkerController: ExportWorkerController | null = null;
+	private executedInWorker = false;
 
 	constructor(config: VideoExporterConfig) {
 		this.config = config;
 	}
 
+	didRunInWorker(): boolean {
+		return this.executedInWorker;
+	}
+
+	private async tryExportInOffscreenWorker(
+		overrideConfig?: VideoExporterConfig,
+	): Promise<ExportResult | null> {
+		if (this.config.useWorker === false || !canUseExportWorker() || this.cancelled) {
+			return null;
+		}
+
+		const workerConfig = overrideConfig ?? this.config;
+		const controller = startExportInWorker(workerConfig);
+		this.activeWorkerController = controller;
+		try {
+			const result = await controller.promise;
+			if (this.cancelled) {
+				if (result.tempFilePath) {
+					await window.electronAPI
+						?.discardExportedTemp?.(result.tempFilePath)
+						.catch(() => undefined);
+				}
+				return { success: false, error: "Export cancelled" };
+			}
+			if (result.success) {
+				this.executedInWorker = true;
+				return result;
+			}
+			console.warn(
+				"[VideoExporter] OffscreenCanvas worker export returned failure; falling back to main thread:",
+				result.error,
+			);
+			return null;
+		} catch (error) {
+			if (this.cancelled) return { success: false, error: "Export cancelled" };
+			console.warn(
+				"[VideoExporter] OffscreenCanvas worker export failed to run; falling back to main thread:",
+				error,
+			);
+			return null;
+		} finally {
+			if (this.activeWorkerController === controller) {
+				this.activeWorkerController = null;
+			}
+		}
+	}
+
 	async export(): Promise<ExportResult> {
+		this.cancelled = false;
+		this.executedInWorker = false;
+		const initialBackendPreference = this.config.backendPreference ?? "auto";
+		const initialPlatform = this.getRuntimePlatform();
+		const shouldTryNativeStaticLayoutFirst =
+			initialBackendPreference === "breeze" ||
+			this.config.experimentalNvidiaCudaExport === true ||
+			shouldPreferNativeStaticLayoutBeforeBreeze(initialPlatform, initialBackendPreference);
+
+		if (!shouldTryNativeStaticLayoutFirst) {
+			const workerResult = await this.tryExportInOffscreenWorker();
+			if (workerResult) {
+				return workerResult;
+			}
+		}
+
 		let useFallbackMediaSource = false;
 		let retriedWithFallbackMediaSource = false;
 		let nativeFailure: string | null = null;
@@ -391,7 +480,7 @@ export class ModernVideoExporter {
 			let inNativeStage = false;
 			try {
 				this.cleanup();
-				this.cancelled = false;
+				this.throwIfCancelled();
 				this.encoderError = null;
 				this.nativeEncoderError = null;
 				this.nativeStaticLayoutSkipReason = null;
@@ -528,6 +617,20 @@ export class ModernVideoExporter {
 					}
 				}
 
+				if (triedNativeStaticLayoutWithProbe && !useNativeEncoder && !this.cancelled) {
+					const workerResult = await this.tryExportInOffscreenWorker({
+						...this.config,
+						experimentalNvidiaCudaExport: false,
+						backendPreference:
+							backendPreference === "breeze" ? "auto" : backendPreference,
+					});
+					if (workerResult) {
+						this.disposeEncoder();
+						return workerResult;
+					}
+				}
+
+				this.throwIfCancelled();
 				this.streamingDecoder = new StreamingVideoDecoder({
 					maxDecodeQueue:
 						this.config.maxDecodeQueue ?? this.backpressureProfile.maxDecodeQueue,
@@ -537,6 +640,7 @@ export class ModernVideoExporter {
 				stageStartedAt = this.getNowMs();
 				const videoInfo = await this.streamingDecoder.loadMetadata(this.config.videoUrl, {
 					useFallbackMediaSource,
+					...(this.config.wasmUrl ? { wasmUrl: this.config.wasmUrl } : {}),
 				});
 				this.sourceVideoInfo = videoInfo;
 				this.metadataLoadTimeMs = this.getNowMs() - stageStartedAt;
@@ -548,8 +652,11 @@ export class ModernVideoExporter {
 					!useNativeEncoder &&
 					nativeAudioPlan.audioMode !== "none" &&
 					// The PCM/FFmpeg path preserves AAC priming; WebCodecs AAC can shift clip cuts.
+					// Worker 内无 OfflineAudioContext，编辑后音轨自动交由主线程离线渲染 + FFmpeg 混流。
 					(requiresClipTimelineRendering(this.config.clipRegions) ||
 						shouldUsePitchPreservingFfmpegAudio ||
+						(typeof OfflineAudioContext === "undefined" &&
+							nativeAudioPlan.audioMode === "edited-track") ||
 						!(await isAacAudioEncodingSupported()));
 				const effectiveDuration = this.streamingDecoder.getEffectiveDuration(
 					this.config.trimRegions,
@@ -606,7 +713,7 @@ export class ModernVideoExporter {
 					timelineEffects: this.config.clipRegions !== undefined,
 					width: this.config.width,
 					height: this.config.height,
-					preferredRenderBackend: undefined,
+					preferredRenderBackend: this.config.preferredRenderBackend,
 					wallpaper: this.config.wallpaper,
 					zoomRegions: this.config.zoomRegions,
 					showShadow: this.config.showShadow,
@@ -658,6 +765,17 @@ export class ModernVideoExporter {
 					cursorSway: this.config.cursorSway,
 					zoomSmoothness: this.config.zoomSmoothness,
 					zoomClassicMode: this.config.zoomClassicMode,
+					...(this.config.useOffscreenCanvas ? { useOffscreenCanvas: true } : {}),
+					...(this.config.wasmUrl ? { wasmUrl: this.config.wasmUrl } : {}),
+					...(this.config.preloadedCursorAssets !== undefined
+						? { preloadedCursorAssets: this.config.preloadedCursorAssets }
+						: {}),
+					...(this.config.preloadedAnnotationBitmaps
+						? { preloadedAnnotationBitmaps: this.config.preloadedAnnotationBitmaps }
+						: {}),
+					...(this.config.preloadedWallpaperBitmap !== undefined
+						? { preloadedWallpaperBitmap: this.config.preloadedWallpaperBitmap }
+						: {}),
 				});
 				await this.renderer.initialize();
 				this.rendererInitTimeMs = this.getNowMs() - stageStartedAt;
@@ -2138,6 +2256,24 @@ export class ModernVideoExporter {
 		onProgress: (progress: number) => void,
 		sourceAudioFallbackPaths = this.config.sourceAudioFallbackPaths,
 	) {
+		if (
+			typeof OfflineAudioContext === "undefined" &&
+			this.config.workerHostRenderEditedAudio
+		) {
+			const hostRendered = await this.measureFinalizationStage(
+				"editedAudioRenderMs",
+				async () =>
+					this.awaitWithFinalizationTimeout(
+						this.config.workerHostRenderEditedAudio!(sourceAudioFallbackPaths),
+						description,
+						"audio",
+						true,
+					),
+			);
+			this.throwIfCancelled();
+			return hostRendered;
+		}
+
 		this.audioProcessor = new AudioProcessor();
 		this.audioProcessor.setOnProgress(onProgress);
 		const audioBlob = await this.measureFinalizationStage("editedAudioRenderMs", async () =>
@@ -2849,6 +2985,8 @@ export class ModernVideoExporter {
 				const buffer = new ArrayBuffer(chunk.byteLength);
 				chunk.copyTo(buffer);
 				this.queueNativeWriteChunk(sessionId, new Uint8Array(buffer));
+				// 编码器吐出 chunk 后及时唤醒可能阻塞在 encodeQueueSize 背压上的渲染循环，避免批量阈值死锁
+				this.notifyEncodeCapacityAvailable();
 			},
 			error: (error) => {
 				if (this.nativeExportSessionId !== sessionId) return;
@@ -2908,7 +3046,7 @@ export class ModernVideoExporter {
 			if (this.cancelled) return;
 			if (this.nativeEncoderError) throw this.nativeEncoderError;
 		}
-		const canvas = this.renderer!.getCanvas();
+		const canvas = this.renderer!.getOutputSurface?.() ?? this.renderer!.getCanvas();
 		// @ts-expect-error - colorSpace is supported at runtime but missing from this DOM typing.
 		const frame = new VideoFrame(canvas, {
 			timestamp,
@@ -3142,7 +3280,7 @@ export class ModernVideoExporter {
 		frameDuration: number,
 		frameIndex: number,
 	) {
-		const canvas = this.renderer!.getCanvas();
+		const canvas = this.renderer!.getOutputSurface?.() ?? this.renderer!.getCanvas();
 
 		// @ts-expect-error - colorSpace not in TypeScript definitions but works at runtime
 		const exportFrame = new VideoFrame(canvas, {
@@ -3691,6 +3829,9 @@ export class ModernVideoExporter {
 
 	cancel(): void {
 		this.cancelled = true;
+		if (this.activeWorkerController) {
+			this.activeWorkerController.cancel();
+		}
 		if (this.streamingDecoder) {
 			this.streamingDecoder.cancel();
 		}
@@ -3698,6 +3839,8 @@ export class ModernVideoExporter {
 			this.audioProcessor.cancel();
 		}
 		this.disposeNativeH264Encoder();
+		// 取消导出时立即唤醒等待编码容量的 Promise，防止 export() 永久死锁
+		this.notifyEncodeCapacityAvailable();
 
 		const nativeExportSessionId = this.nativeExportSessionId;
 		this.nativeExportSessionId = null;
@@ -3745,6 +3888,8 @@ export class ModernVideoExporter {
 		this.audioProcessor?.cancel();
 		this.audioProcessor = null;
 		this.disposeNativeH264Encoder();
+		// 取消导出时立即唤醒等待编码容量的 Promise，防止 export() 永久死锁
+		this.notifyEncodeCapacityAvailable();
 		const nativeExportSessionId = this.nativeExportSessionId;
 		this.nativeExportSessionId = null;
 		if (nativeExportSessionId && typeof window !== "undefined") {

@@ -34,6 +34,7 @@ export function useCloudVideoImport({
 	const targetRef = useRef(timelineTarget);
 	targetRef.current = timelineTarget;
 	useEffect(() => {
+		void accountId;
 		setEntries({});
 		setError(undefined);
 		setStatus(undefined);

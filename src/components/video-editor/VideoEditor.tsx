@@ -17,6 +17,7 @@ import { useProjectLibraryController } from "./project/useProjectLibraryControll
 import { getDevOpenRecordingConfig, getSmokeExportConfig } from "./smokeExportConfig";
 import { useAppearanceState } from "./state/useAppearanceState";
 import { useEditorUiState } from "./state/useEditorUiState";
+import { TransportStoreContext } from "./state/transportStore";
 import { useProjectState } from "./state/useProjectState";
 import { useTimelineState } from "./state/useTimelineState";
 import { useNvidiaCudaExportOptIn } from "./useNvidiaCudaExportOptIn";
@@ -273,6 +274,7 @@ export default function VideoEditor() {
 		shortcuts,
 		isMac,
 		appPlatform,
+		transportStore: ui.transportStore,
 		timeline,
 		appearance,
 		videoPath,
@@ -314,6 +316,19 @@ export default function VideoEditor() {
 		annotationCommands,
 	} = editing;
 	const { effectiveSpeedRegions, effectiveZoomRegions } = projection;
+	const pausedSourceTime =
+		projection.mapTimelineTimeToSourceTime(projection.timelinePlayheadTime * 1000) / 1000;
+
+	// 暂停态或剪辑结构变动时，把精确映射后的时间轴/源视频时间与播放态同步到 Headless TransportStore；
+	// 播放期间由 VideoPlayback 独占以 60–120Hz 直写 TransportStore，不触发本组件重渲染。
+	useEffect(() => {
+		ui.transportStore.setPlaying(isPlaying);
+	}, [isPlaying, ui.transportStore]);
+	useEffect(() => {
+		if (!isPlaying) {
+			ui.transportStore.setTime(projection.timelinePlayheadTime, pausedSourceTime);
+		}
+	}, [isPlaying, pausedSourceTime, projection.timelinePlayheadTime, ui.transportStore]);
 
 	const exportController = useEditorExportController({
 		t,
@@ -380,27 +395,29 @@ export default function VideoEditor() {
 		handleClearWebcam,
 	});
 	return (
-		<EditorShell
-			t={t}
-			project={project}
-			appearance={appearance}
-			timeline={timeline}
-			ui={ui}
-			presets={presets}
-			projectController={projectController}
-			editing={editing}
-			exportController={exportController}
-			exportSettings={exportSettings}
-			exportSession={exportSession}
-			exportDimensions={exportDimensions}
-			settingsPanelProps={settingsPanelProps}
-			headerLeftControlsPaddingClass={headerLeftControlsPaddingClass}
-			hasCaptionsForSidecar={hasCaptionsForSidecar}
-			nvidiaCudaExportAvailable={nvidiaCudaExportAvailable}
-			experimentalNvidiaCudaExport={experimentalNvidiaCudaExport}
-			setExperimentalNvidiaCudaExport={setExperimentalNvidiaCudaExport}
-			effectiveShowCursor={effectiveShowCursor}
-			previewAspectRatioValue={previewAspectRatioValue}
-		/>
+		<TransportStoreContext.Provider value={ui.transportStore}>
+			<EditorShell
+				t={t}
+				project={project}
+				appearance={appearance}
+				timeline={timeline}
+				ui={ui}
+				presets={presets}
+				projectController={projectController}
+				editing={editing}
+				exportController={exportController}
+				exportSettings={exportSettings}
+				exportSession={exportSession}
+				exportDimensions={exportDimensions}
+				settingsPanelProps={settingsPanelProps}
+				headerLeftControlsPaddingClass={headerLeftControlsPaddingClass}
+				hasCaptionsForSidecar={hasCaptionsForSidecar}
+				nvidiaCudaExportAvailable={nvidiaCudaExportAvailable}
+				experimentalNvidiaCudaExport={experimentalNvidiaCudaExport}
+				setExperimentalNvidiaCudaExport={setExperimentalNvidiaCudaExport}
+				effectiveShowCursor={effectiveShowCursor}
+				previewAspectRatioValue={previewAspectRatioValue}
+			/>
+		</TransportStoreContext.Provider>
 	);
 }

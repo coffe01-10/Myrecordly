@@ -64,6 +64,42 @@ const CAPTION_ENTER_MS = 180;
 const CAPTION_EXIT_MS = CAPTION_ENTER_MS;
 const CAPTION_BLOCK_GAP_BREAK_MS = 500;
 
+export function getCaptionPreviewTimeMs(
+	cues: CaptionCue[],
+	settings: AutoCaptionSettings | undefined,
+	sourceMs: number,
+	isPlaying: boolean,
+): number {
+	if (!settings?.enabled || cues.length === 0) return -1;
+	if (!isPlaying) return sourceMs;
+
+	for (let index = 0; index < cues.length; index += 1) {
+		const cue = cues[index];
+		const nextCue = cues[index + 1];
+		const bridgesGap = nextCue && nextCue.startMs - cue.endMs < CAPTION_BLOCK_GAP_BREAK_MS;
+		const effectiveEndMs = bridgesGap ? Math.max(cue.endMs, nextCue.startMs) : cue.endMs;
+		if (sourceMs < cue.startMs || sourceMs > effectiveEndMs) continue;
+
+		const inAnimationWindow =
+			settings.animationStyle !== "none" &&
+			(sourceMs - cue.startMs < 200 || Math.abs(cue.endMs - sourceMs) < 200);
+		const sampleIntervalMs = inAnimationWindow ? 33 : 120;
+		const cueSampleMs =
+			cue.startMs + Math.floor((sourceMs - cue.startMs) / sampleIntervalMs) * sampleIntervalMs;
+
+		if (!Array.isArray(cue.words) || cue.words.length === 0) return cueSampleMs;
+		let wordStartMs = cue.startMs;
+		for (const word of cue.words) {
+			if (sourceMs < word.startMs) break;
+			wordStartMs = Math.max(wordStartMs, word.startMs);
+		}
+		// Adjacent pages share the word boundary. Once past it, sample inside the new page.
+		const wordSampleMs = Math.min(sourceMs, wordStartMs + 1);
+		return inAnimationWindow ? Math.max(cueSampleMs, wordSampleMs) : wordSampleMs;
+	}
+	return -1;
+}
+
 function clamp(value: number, min: number, max: number) {
 	return Math.min(max, Math.max(min, value));
 }

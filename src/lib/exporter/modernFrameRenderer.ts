@@ -1,4 +1,13 @@
-import { Application, BlurFilter, Container, Graphics, Rectangle, Sprite, Texture } from "pixi.js";
+import {
+	Application,
+	BlurFilter,
+	Container,
+	Graphics,
+	Rectangle,
+	RenderTexture,
+	Sprite,
+	Texture,
+} from "pixi.js";
 import { MotionBlurFilter } from "pixi-filters/motion-blur";
 import { ZoomBlurFilter } from "pixi-filters/zoom-blur";
 import { buildActiveCaptionLayout } from "@/components/video-editor/captionLayout";
@@ -27,6 +36,7 @@ import type {
 	ZoomTransitionEasing,
 } from "@/components/video-editor/types";
 import {
+	BLUR_ANNOTATION_STRENGTH,
 	DEFAULT_WEBCAM_ROUNDNESS,
 	getDefaultCaptionFontFamily,
 } from "@/components/video-editor/types";
@@ -37,8 +47,10 @@ import {
 } from "@/components/video-editor/videoPlayback/cursorFollowCamera";
 import {
 	DEFAULT_CURSOR_CONFIG,
+	hydrateWorkerCursorAssets,
 	PixiCursorOverlay,
 	preloadCursorAssets,
+	type WorkerCursorAssetBundle,
 } from "@/components/video-editor/videoPlayback/cursorRenderer";
 import {
 	computePaddedLayout,
@@ -86,6 +98,16 @@ import {
 	renderAnnotations,
 	renderAnnotationToCanvas,
 } from "./annotationRenderer";
+import {
+	createExportCanvas,
+	type Export2DCanvas,
+	type Export2DContext,
+	exportCanvasToPngDataUrl,
+	getExport2DContext,
+	getExportImageDimensions,
+	isExportWorkerRuntime,
+	loadExportImageSource,
+} from "./exportCanvasUtils";
 import { ForwardFrameSource } from "./forwardFrameSource";
 import { resolveMediaElementSource } from "./localMediaSource";
 import {
@@ -96,11 +118,21 @@ import {
 } from "./shadowProfile";
 import type { ExportRenderBackend } from "./types";
 
-interface FrameRenderConfig {
+export interface FrameRenderConfig {
 	timelineEffects?: boolean;
 	width: number;
 	height: number;
 	preferredRenderBackend?: ExportRenderBackend;
+	/** 强制使用 OffscreenCanvas 作为渲染输出表面（Worker 内自动启用） */
+	useOffscreenCanvas?: boolean;
+	/** 主线程预解析的 web-demuxer.wasm 绝对 URL（供 Worker 内视频壁纸/Webcam 解码） */
+	wasmUrl?: string;
+	/** 主线程预光栅化的光标位图包（供 Worker 内零 DOM 光标渲染） */
+	preloadedCursorAssets?: WorkerCursorAssetBundle | null;
+	/** 主线程预加载的标注图片位图映射 */
+	preloadedAnnotationBitmaps?: Record<string, ImageBitmap>;
+	/** 主线程预加载的静态壁纸图片位图 */
+	preloadedWallpaperBitmap?: ImageBitmap | null;
 	wallpaper: string;
 	zoomRegions: ZoomRegion[];
 	showShadow: boolean;
@@ -187,8 +219,8 @@ interface MutableVideoTextureSource {
 interface ShadowLayer {
 	container: Container;
 	sprite: Sprite | null;
-	canvas: HTMLCanvasElement | null;
-	context: CanvasRenderingContext2D | null;
+	canvas: Export2DCanvas | null;
+	context: Export2DContext | null;
 	textureSource: MutableVideoTextureSource | null;
 	offsetScale: number;
 	alphaScale: number;
@@ -220,9 +252,19 @@ interface AnnotationSpriteEntry {
 	texture: Texture;
 }
 
+interface BlurAnnotationEntry {
+	annotation: AnnotationRegion;
+	container: Container;
+	snapshotSprite: Sprite;
+	blurFilter: BlurFilter;
+	maskGraphics: Graphics;
+	tintGraphics: Graphics | null;
+	baseStrength: number;
+}
+
 interface ExportCompositeCanvasState {
-	canvas: HTMLCanvasElement;
-	context: CanvasRenderingContext2D;
+	canvas: Export2DCanvas;
+	context: Export2DContext;
 }
 
 type ResolvedCaptionLayout = NonNullable<ReturnType<typeof buildActiveCaptionLayout>>;
@@ -287,21 +329,8 @@ function createAnimationState(): AnimationState {
 	};
 }
 
-function configureHighQuality2DContext(
-	context: CanvasRenderingContext2D | null,
-): CanvasRenderingContext2D | null {
-	if (!context) {
-		return null;
-	}
-
-	context.imageSmoothingEnabled = true;
-	context.imageSmoothingQuality = "high";
-
-	return context;
-}
-
 function drawSourceCoverToCanvas(
-	ctx: CanvasRenderingContext2D,
+	ctx: Export2DContext,
 	source: CanvasImageSource,
 	sourceWidth: number,
 	sourceHeight: number,
@@ -385,6 +414,8 @@ export class FrameRenderer {
 	private annotationAssets: AnnotationRenderAssets | null = null;
 	private annotationScaleFactor = 1;
 	private annotationSprites: AnnotationSpriteEntry[] = [];
+	private blurAnnotationEntries: BlurAnnotationEntry[] = [];
+	private sceneBlurSnapshotTexture: RenderTexture | null = null;
 	private backgroundForwardFrameSource: ForwardFrameSource | null = null;
 	private backgroundForwardFrameSourceUrl: string | null = null;
 	private backgroundForwardFrameDurationSec: number | null = null;
@@ -401,23 +432,28 @@ export class FrameRenderer {
 	private webcamDecodedFrame: VideoFrame | null = null;
 	private webcamVideoElement: HTMLVideoElement | null = null;
 	private webcamSeekPromise: Promise<void> | null = null;
-	private webcamFrameCacheCanvas: HTMLCanvasElement | null = null;
-	private webcamFrameCacheCtx: CanvasRenderingContext2D | null = null;
-	private sceneVideoFrameStagingCanvas: HTMLCanvasElement | null = null;
-	private sceneVideoFrameStagingCtx: CanvasRenderingContext2D | null = null;
-	private backgroundVideoFrameStagingCanvas: HTMLCanvasElement | null = null;
-	private backgroundVideoFrameStagingCtx: CanvasRenderingContext2D | null = null;
-	private webcamVideoFrameStagingCanvas: HTMLCanvasElement | null = null;
-	private webcamVideoFrameStagingCtx: CanvasRenderingContext2D | null = null;
-	private captionMeasureCanvas: HTMLCanvasElement | null = null;
-	private captionMeasureCtx: CanvasRenderingContext2D | null = null;
-	private captionCanvas: HTMLCanvasElement | null = null;
-	private captionCtx: CanvasRenderingContext2D | null = null;
+	private webcamFrameCacheCanvas: Export2DCanvas | null = null;
+	private webcamFrameCacheCtx: Export2DContext | null = null;
+	private sceneVideoFrameStagingCanvas: Export2DCanvas | null = null;
+	private sceneVideoFrameStagingCtx: Export2DContext | null = null;
+	private backgroundVideoFrameStagingCanvas: Export2DCanvas | null = null;
+	private backgroundVideoFrameStagingCtx: Export2DContext | null = null;
+	private webcamVideoFrameStagingCanvas: Export2DCanvas | null = null;
+	private webcamVideoFrameStagingCtx: Export2DContext | null = null;
+	private captionMeasureCanvas: Export2DCanvas | null = null;
+	private captionMeasureCtx: Export2DContext | null = null;
+	private captionCanvas: Export2DCanvas | null = null;
+	private captionCtx: Export2DContext | null = null;
 	private captionSprite: Sprite | null = null;
 	private captionTextureSource: MutableVideoTextureSource | null = null;
 	private captionRenderKey: string | null = null;
 	private exportCompositeCanvas: ExportCompositeCanvasState | null = null;
-	private outputCanvasOverride: HTMLCanvasElement | null = null;
+	private outputCanvasOverride: Export2DCanvas | null = null;
+	private webcamShadowBaseLayout: {
+		width: number;
+		height: number;
+		shadowStrength: number;
+	} | null = null;
 	private config: FrameRenderConfig;
 	private animationState: AnimationState;
 	private motionBlurState: MotionBlurState;
@@ -427,6 +463,7 @@ export class FrameRenderer {
 	private cursorFollowCamera: CursorFollowCameraState;
 	private lastContentTimeMs: number | null = null;
 	private layoutCache: LayoutCache | null = null;
+	private annotationLayerBuiltWithLayout = false;
 	private currentVideoTime = 0;
 	private cursorOverlay: PixiCursorOverlay | null = null;
 	private lastSyncedWebcamTime: number | null = null;
@@ -475,6 +512,9 @@ export class FrameRenderer {
 	async initialize(): Promise<void> {
 		let cursorOverlayEnabled = true;
 		try {
+			if (this.config.preloadedCursorAssets) {
+				hydrateWorkerCursorAssets(this.config.preloadedCursorAssets);
+			}
 			await preloadCursorAssets();
 		} catch (error) {
 			cursorOverlayEnabled = false;
@@ -484,12 +524,12 @@ export class FrameRenderer {
 			);
 		}
 
-		const canvas = document.createElement("canvas");
-		canvas.width = this.config.width;
-		canvas.height = this.config.height;
+		const canvas = createExportCanvas(this.config.width, this.config.height, {
+			preferOffscreen: Boolean(this.config.useOffscreenCanvas || isExportWorkerRuntime()),
+		});
 
 		try {
-			const exportCanvas = canvas as HTMLCanvasElement & {
+			const exportCanvas = canvas as Export2DCanvas & {
 				colorSpace?: string;
 			};
 			if ("colorSpace" in exportCanvas) {
@@ -588,7 +628,10 @@ export class FrameRenderer {
 		await this.setupWebcamSource();
 
 		this.annotationScaleFactor = this.calculateAnnotationScaleFactor();
-		this.annotationAssets = await preloadAnnotationAssets(this.config.annotationRegions ?? []);
+		this.annotationAssets = await preloadAnnotationAssets(
+			this.config.annotationRegions ?? [],
+			this.config.preloadedAnnotationBitmaps,
+		);
 		await this.setupAnnotationLayer();
 		this.setupCaptionResources();
 
@@ -606,17 +649,19 @@ export class FrameRenderer {
 	}
 
 	private async createPixiApplication(
-		canvas: HTMLCanvasElement,
+		canvas: Export2DCanvas,
 	): Promise<{ app: Application; backend: ExportRenderBackend }> {
+		const isOffscreen =
+			typeof OffscreenCanvas !== "undefined" && canvas instanceof OffscreenCanvas;
 		const baseOptions = {
-			canvas,
+			canvas: canvas as HTMLCanvasElement,
 			width: this.config.width,
 			height: this.config.height,
 			backgroundAlpha: 0,
 			antialias: true,
 			failIfMajorPerformanceCaveat: false,
 			resolution: 1,
-			autoDensity: true,
+			autoDensity: !isOffscreen,
 			autoStart: false,
 			sharedTicker: false,
 			powerPreference: "high-performance" as const,
@@ -725,10 +770,8 @@ export class FrameRenderer {
 			return;
 		}
 
-		layer.canvas = document.createElement("canvas");
-		layer.canvas.width = targetWidth;
-		layer.canvas.height = targetHeight;
-		layer.context = configureHighQuality2DContext(layer.canvas.getContext("2d"));
+		layer.canvas = createExportCanvas(targetWidth, targetHeight);
+		layer.context = getExport2DContext(layer.canvas);
 
 		if (!layer.context) {
 			throw new Error("Failed to create shadow export canvas");
@@ -869,7 +912,12 @@ export class FrameRenderer {
 		fallbackWidth: number,
 		fallbackHeight: number,
 	): Promise<CanvasImageSource | VideoFrame> {
-		if (this.rendererBackend !== "webgpu" || typeof createImageBitmap !== "function") {
+		// WebGL2 原生支持 gl.texImage2D/gl.texSubImage2D 直接上传 VideoFrame，零 2D 中转拷贝
+		if (this.rendererBackend !== "webgpu") {
+			return frame;
+		}
+
+		if (typeof createImageBitmap !== "function") {
 			return this.stageVideoFrameForTexture(frame, kind, fallbackWidth, fallbackHeight);
 		}
 
@@ -938,7 +986,7 @@ export class FrameRenderer {
 		kind: "scene" | "background" | "webcam",
 		width: number,
 		height: number,
-	): { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D } | null {
+	): { canvas: Export2DCanvas; context: Export2DContext } | null {
 		const targetWidth = Math.max(1, Math.ceil(width));
 		const targetHeight = Math.max(1, Math.ceil(height));
 		const currentCanvas =
@@ -963,12 +1011,9 @@ export class FrameRenderer {
 			return { canvas: currentCanvas, context: currentContext };
 		}
 
-		const canvas = document.createElement("canvas");
-		canvas.width = targetWidth;
-		canvas.height = targetHeight;
-		const context = configureHighQuality2DContext(
-			canvas.getContext("2d", { willReadFrequently: true }),
-		);
+		const canvas = createExportCanvas(targetWidth, targetHeight);
+		// 移除 willReadFrequently: true，避免 Chromium 退化为纯 CPU Skia 位图造成 4K 帧 GPU↔CPU 同步回读
+		const context = getExport2DContext(canvas);
 		if (!context) {
 			return null;
 		}
@@ -1022,7 +1067,8 @@ export class FrameRenderer {
 			return this.resolveRetainedVideoFrameSource(frame, kind, fallbackWidth, fallbackHeight);
 		}
 
-		return this.stageVideoFrameOnCanvas(frame, kind, fallbackWidth, fallbackHeight);
+		// WebGL2 直接上传 VideoFrame，免去每帧全尺寸 2D staging 拷贝
+		return frame;
 	}
 
 	private replaceSpriteTexture(
@@ -1087,6 +1133,7 @@ export class FrameRenderer {
 
 		this.backgroundSprite = null;
 		this.backgroundTextureSource = null;
+		this.backgroundBlurFilter?.destroy();
 		this.backgroundBlurFilter = null;
 		this.backgroundContainer?.removeChildren();
 	}
@@ -1105,7 +1152,9 @@ export class FrameRenderer {
 
 				try {
 					const frameSource = new ForwardFrameSource();
-					const metadata = await frameSource.initialize(videoSrc);
+					const metadata = this.config.wasmUrl
+						? await frameSource.initialize(videoSrc, { wasmUrl: this.config.wasmUrl })
+						: await frameSource.initialize(videoSrc);
 					this.backgroundForwardFrameSource = frameSource;
 					this.backgroundForwardFrameSourceUrl = videoSrc;
 					this.backgroundForwardFrameDurationSec = getEffectiveVideoStreamDurationSeconds(
@@ -1119,6 +1168,7 @@ export class FrameRenderer {
 					this.lastSyncedBackgroundLoopTimeSec = null;
 					return;
 				} catch (error) {
+					if (isExportWorkerRuntime()) throw error;
 					console.warn(
 						"[FrameRenderer] Decoder-backed video wallpaper unavailable during export; falling back to media element sync:",
 						error,
@@ -1131,49 +1181,38 @@ export class FrameRenderer {
 				return;
 			}
 
-			const bgCanvas = document.createElement("canvas");
-			bgCanvas.width = this.config.width;
-			bgCanvas.height = this.config.height;
-			const bgCtx = configureHighQuality2DContext(bgCanvas.getContext("2d"));
+			const bgCanvas = createExportCanvas(this.config.width, this.config.height);
+			const bgCtx = getExport2DContext(bgCanvas);
 
 			if (!bgCtx) {
 				throw new Error("Failed to get 2D context for background canvas");
 			}
 
-			if (
+			if (this.config.preloadedWallpaperBitmap) {
+				const bitmap = this.config.preloadedWallpaperBitmap;
+				drawSourceCoverToCanvas(
+					bgCtx,
+					bitmap,
+					bitmap.width,
+					bitmap.height,
+					this.config.width,
+					this.config.height,
+				);
+			} else if (
 				wallpaper.startsWith("file://") ||
 				wallpaper.startsWith("data:") ||
 				wallpaper.startsWith("/") ||
 				wallpaper.startsWith("http")
 			) {
-				const img = new Image();
 				const imageUrl = await this.resolveWallpaperImageUrl(wallpaper);
-				if (
-					imageUrl.startsWith("http") &&
-					window.location.origin &&
-					!imageUrl.startsWith(window.location.origin)
-				) {
-					img.crossOrigin = "anonymous";
-				}
-
-				await new Promise<void>((resolve, reject) => {
-					img.onload = () => resolve();
-					img.onerror = (err) => {
-						console.error(
-							"[FrameRenderer] Failed to load background image:",
-							imageUrl,
-							err,
-						);
-						reject(new Error(`Failed to load background image: ${imageUrl}`));
-					};
-					img.src = imageUrl;
-				});
+				const img = await loadExportImageSource(imageUrl);
+				const dims = getExportImageDimensions(img);
 
 				drawSourceCoverToCanvas(
 					bgCtx,
 					img,
-					img.width,
-					img.height,
+					dims.width,
+					dims.height,
 					this.config.width,
 					this.config.height,
 				);
@@ -1190,7 +1229,22 @@ export class FrameRenderer {
 					bgCtx.fillRect(0, 0, this.config.width, this.config.height);
 				} else {
 					const [, type, params] = gradientMatch;
-					const parts = params.split(",").map((value) => value.trim());
+					// 括号感知切分，避免把 rgba(r, g, b, a) 内部逗号切碎
+					const parts: string[] = [];
+					let current = "";
+					let depth = 0;
+					for (let i = 0; i < params.length; i += 1) {
+						const ch = params[i];
+						if (ch === "(") depth += 1;
+						else if (ch === ")") depth = Math.max(0, depth - 1);
+						if (ch === "," && depth === 0) {
+							parts.push(current.trim());
+							current = "";
+						} else {
+							current += ch;
+						}
+					}
+					if (current.trim()) parts.push(current.trim());
 					const gradient =
 						type === "linear"
 							? bgCtx.createLinearGradient(0, 0, 0, this.config.height)
@@ -1243,17 +1297,16 @@ export class FrameRenderer {
 				this.config.height / 2,
 			);
 		} catch (error) {
+			if (isExportWorkerRuntime() && isVideoWallpaperSource(wallpaper)) throw error;
 			console.error("[FrameRenderer] Error setting up background, using fallback:", error);
-			const fallback = document.createElement("canvas");
-			fallback.width = this.config.width;
-			fallback.height = this.config.height;
-			const ctx = configureHighQuality2DContext(fallback.getContext("2d"));
+			const fallback = createExportCanvas(this.config.width, this.config.height);
+			const ctx = getExport2DContext(fallback);
 			if (!ctx) {
 				throw new Error("Failed to create fallback background context");
 			}
 			ctx.fillStyle = "#000000";
 			ctx.fillRect(0, 0, fallback.width, fallback.height);
-			this.backgroundSprite = new Sprite(Texture.from(fallback));
+			this.backgroundSprite = new Sprite(Texture.from(fallback as HTMLCanvasElement));
 			this.backgroundContainer?.addChild(this.backgroundSprite);
 			applyCoverLayoutToSprite(
 				this.backgroundSprite,
@@ -1350,12 +1403,10 @@ export class FrameRenderer {
 	}
 
 	private createPreblurredBackgroundCanvas(
-		sourceCanvas: HTMLCanvasElement,
-	): HTMLCanvasElement | null {
-		const blurredCanvas = document.createElement("canvas");
-		blurredCanvas.width = sourceCanvas.width;
-		blurredCanvas.height = sourceCanvas.height;
-		const blurredCtx = configureHighQuality2DContext(blurredCanvas.getContext("2d"));
+		sourceCanvas: Export2DCanvas,
+	): Export2DCanvas | null {
+		const blurredCanvas = createExportCanvas(sourceCanvas.width, sourceCanvas.height);
+		const blurredCtx = getExport2DContext(blurredCanvas);
 		if (!blurredCtx) {
 			return null;
 		}
@@ -1397,7 +1448,9 @@ export class FrameRenderer {
 		}
 
 		const nextSource = new ForwardFrameSource();
-		const metadata = await nextSource.initialize(sourceUrl);
+		const metadata = this.config.wasmUrl
+			? await nextSource.initialize(sourceUrl, { wasmUrl: this.config.wasmUrl })
+			: await nextSource.initialize(sourceUrl);
 		const previousSource = this.backgroundForwardFrameSource;
 
 		this.backgroundForwardFrameSource = nextSource;
@@ -1440,11 +1493,8 @@ export class FrameRenderer {
 			return this.exportCompositeCanvas;
 		}
 
-		const canvas = document.createElement("canvas");
-		canvas.width = targetWidth;
-		canvas.height = targetHeight;
-
-		const context = configureHighQuality2DContext(canvas.getContext("2d"));
+		const canvas = createExportCanvas(targetWidth, targetHeight);
+		const context = getExport2DContext(canvas);
 		if (!context) {
 			return null;
 		}
@@ -1457,7 +1507,7 @@ export class FrameRenderer {
 		return this.exportCompositeCanvas;
 	}
 
-	private drawCaptionOverlay(context: CanvasRenderingContext2D): void {
+	private drawCaptionOverlay(context: Export2DContext): void {
 		if (
 			!this.captionContainer?.visible ||
 			!this.captionSprite?.visible ||
@@ -1513,6 +1563,19 @@ export class FrameRenderer {
 		this.outputCanvasOverride = canvas;
 	}
 
+	private clearBlurAnnotationEntries(): void {
+		for (const entry of this.blurAnnotationEntries) {
+			entry.snapshotSprite.filters = null;
+			entry.blurFilter.destroy();
+			entry.container.mask = null;
+			entry.maskGraphics.destroy();
+			entry.tintGraphics?.destroy();
+			entry.snapshotSprite.destroy({ texture: false, textureSource: false });
+			entry.container.destroy({ children: false });
+		}
+		this.blurAnnotationEntries = [];
+	}
+
 	private async setupAnnotationLayer(): Promise<void> {
 		if (!this.annotationContainer) {
 			return;
@@ -1523,11 +1586,13 @@ export class FrameRenderer {
 			entry.texture.destroy(true);
 		}
 		this.annotationSprites = [];
+		this.clearBlurAnnotationEntries();
 		this.annotationContainer.removeChildren();
 
 		const annotations = [...(this.config.annotationRegions ?? [])].sort(
 			(first, second) => first.zIndex - second.zIndex,
 		);
+		this.annotationLayerBuiltWithLayout = Boolean(this.layoutCache?.maskRect);
 
 		for (const annotation of annotations) {
 			const annotationRect = this.layoutCache?.maskRect ?? {
@@ -1545,6 +1610,55 @@ export class FrameRenderer {
 				continue;
 			}
 
+			// 纯 GPU Blur 标注节点：采样底层 GPU RenderTexture + BlurFilter + 圆角遮罩，彻底免去 4K 整帧 2D 回读拷贝
+			if (annotation.type === "blur") {
+				const borderRadius = Math.max(
+					0,
+					(annotation.style.borderRadius ?? 0) * this.annotationScaleFactor,
+				);
+				const baseStrength = Math.max(
+					0,
+					(annotation.blurIntensity ?? BLUR_ANNOTATION_STRENGTH) *
+						this.annotationScaleFactor,
+				);
+				const blurContainer = new Container();
+				const snapshotSprite = new Sprite(Texture.EMPTY);
+				const blurFilter = new BlurFilter({
+					strength: baseStrength,
+					quality: 4,
+				});
+				blurFilter.repeatEdgePixels = true;
+				snapshotSprite.filters = [blurFilter];
+				blurContainer.addChild(snapshotSprite);
+
+				let tintGraphics: Graphics | null = null;
+				if (annotation.blurColor && annotation.blurColor !== "transparent") {
+					tintGraphics = new Graphics();
+					tintGraphics.roundRect(x, y, width, height, borderRadius);
+					tintGraphics.fill(annotation.blurColor);
+					blurContainer.addChild(tintGraphics);
+				}
+
+				const maskGraphics = new Graphics();
+				maskGraphics.roundRect(x, y, width, height, borderRadius);
+				maskGraphics.fill({ color: 0xffffff });
+				blurContainer.addChild(maskGraphics);
+				blurContainer.mask = maskGraphics;
+				blurContainer.visible = false;
+
+				this.annotationContainer.addChild(blurContainer);
+				this.blurAnnotationEntries.push({
+					annotation,
+					container: blurContainer,
+					snapshotSprite,
+					blurFilter,
+					maskGraphics,
+					tintGraphics,
+					baseStrength,
+				});
+				continue;
+			}
+
 			const canvas = await renderAnnotationToCanvas(
 				annotation,
 				width,
@@ -1556,7 +1670,7 @@ export class FrameRenderer {
 				continue;
 			}
 
-			const texture = Texture.from(canvas);
+			const texture = Texture.from(canvas as HTMLCanvasElement);
 			const sprite = new Sprite(texture);
 			sprite.position.set(x, y);
 			sprite.visible = false;
@@ -1571,6 +1685,11 @@ export class FrameRenderer {
 				currentTimeMs >= entry.annotation.startMs &&
 				currentTimeMs <= entry.annotation.endMs;
 		}
+		for (const entry of this.blurAnnotationEntries) {
+			entry.container.visible =
+				currentTimeMs >= entry.annotation.startMs &&
+				currentTimeMs <= entry.annotation.endMs;
+		}
 	}
 
 	private setupCaptionResources(): void {
@@ -1578,12 +1697,8 @@ export class FrameRenderer {
 			return;
 		}
 
-		this.captionMeasureCanvas = document.createElement("canvas");
-		this.captionMeasureCanvas.width = 1;
-		this.captionMeasureCanvas.height = 1;
-		this.captionMeasureCtx = configureHighQuality2DContext(
-			this.captionMeasureCanvas.getContext("2d"),
-		);
+		this.captionMeasureCanvas = createExportCanvas(1, 1);
+		this.captionMeasureCtx = getExport2DContext(this.captionMeasureCanvas);
 	}
 
 	private buildCaptionRenderState(timeMs: number): CaptionRenderState | null {
@@ -1657,16 +1772,14 @@ export class FrameRenderer {
 			return;
 		}
 
-		this.captionCanvas = document.createElement("canvas");
-		this.captionCanvas.width = targetWidth;
-		this.captionCanvas.height = targetHeight;
-		this.captionCtx = configureHighQuality2DContext(this.captionCanvas.getContext("2d"));
+		this.captionCanvas = createExportCanvas(targetWidth, targetHeight);
+		this.captionCtx = getExport2DContext(this.captionCanvas);
 
 		if (!this.captionCtx) {
 			throw new Error("Failed to create caption export canvas");
 		}
 
-		const nextTexture = Texture.from(this.captionCanvas);
+		const nextTexture = Texture.from(this.captionCanvas as HTMLCanvasElement);
 		if (this.captionSprite) {
 			const previousTexture = this.captionSprite.texture;
 			this.captionSprite.texture = nextTexture;
@@ -1801,6 +1914,7 @@ export class FrameRenderer {
 				decodedFrame =
 					await this.backgroundForwardFrameSource.getFrameAtTime(normalizedTargetTime);
 			} catch (error) {
+				if (isExportWorkerRuntime()) throw error;
 				console.warn(
 					"[FrameRenderer] Decoder-backed video wallpaper failed during export; falling back to media element sync:",
 					error,
@@ -1848,6 +1962,7 @@ export class FrameRenderer {
 					}
 					return;
 				} catch (error) {
+					if (isExportWorkerRuntime()) throw error;
 					console.warn(
 						"[FrameRenderer] Unable to wrap looping video wallpaper at decoded EOF during export:",
 						error,
@@ -2019,8 +2134,13 @@ export class FrameRenderer {
 		}
 
 		const resolved = await getAssetPath(wallpaper.replace(/^\/+/, ""));
-		if (resolved.startsWith("/") && window.location.protocol.startsWith("http")) {
-			return `${window.location.origin}${resolved}`;
+		const currentLocation = typeof window !== "undefined" ? window.location : globalThis.location;
+		if (
+			resolved.startsWith("/") &&
+			currentLocation?.protocol?.startsWith("http") &&
+			currentLocation.origin
+		) {
+			return `${currentLocation.origin}${resolved}`;
 		}
 
 		return resolved;
@@ -2072,6 +2192,9 @@ export class FrameRenderer {
 		videoSrc: string,
 		errorLabel: string,
 	): Promise<boolean> {
+		if (typeof document === "undefined") {
+			return false;
+		}
 		if (this.backgroundVideoElement) {
 			try {
 				this.backgroundVideoElement.pause();
@@ -2194,6 +2317,9 @@ export class FrameRenderer {
 
 	private async loadWebcamMediaElementSource(webcamUrl: string): Promise<boolean> {
 		this.clearWebcamMediaElement();
+		if (typeof document === "undefined") {
+			return false;
+		}
 
 		let webcamSource: Awaited<ReturnType<typeof resolveMediaElementSource>>;
 		try {
@@ -2281,7 +2407,11 @@ export class FrameRenderer {
 
 		try {
 			const frameSource = new ForwardFrameSource();
-			await frameSource.initialize(webcamUrl);
+			if (this.config.wasmUrl) {
+				await frameSource.initialize(webcamUrl, { wasmUrl: this.config.wasmUrl });
+			} else {
+				await frameSource.initialize(webcamUrl);
+			}
 			this.webcamForwardFrameSource = frameSource;
 			this.webcamVideoElement = null;
 			this.webcamSeekPromise = null;
@@ -2359,12 +2489,8 @@ export class FrameRenderer {
 			return true;
 		}
 
-		this.webcamFrameCacheCanvas = document.createElement("canvas");
-		this.webcamFrameCacheCanvas.width = targetWidth;
-		this.webcamFrameCacheCanvas.height = targetHeight;
-		this.webcamFrameCacheCtx = configureHighQuality2DContext(
-			this.webcamFrameCacheCanvas.getContext("2d"),
-		);
+		this.webcamFrameCacheCanvas = createExportCanvas(targetWidth, targetHeight);
+		this.webcamFrameCacheCtx = getExport2DContext(this.webcamFrameCacheCanvas);
 
 		return !!this.webcamFrameCacheCtx;
 	}
@@ -2517,24 +2643,53 @@ export class FrameRenderer {
 		});
 		this.webcamMaskGraphics.fill({ color: 0xffffff });
 
-		for (const layer of this.webcamShadowLayers) {
-			if (nextLayout.shadowStrength <= 0) {
-				layer.container.visible = false;
-				continue;
-			}
+		// 性能优化：Webcam 阴影贴图按基准尺寸光栅化一次，Zoom 动画期 reactToZoom 仅改 GPU scale，
+		// 彻底消除缩放过渡期间每帧重复创建 2D Canvas + ctx.filter blur + texImage2D 上传。
+		const canScaleCachedWebcamShadow =
+			nextLayout.shadowStrength > 0 &&
+			this.webcamShadowBaseLayout !== null &&
+			areNearlyEqual(
+				this.webcamShadowBaseLayout.shadowStrength,
+				nextLayout.shadowStrength,
+				0.005,
+			) &&
+			this.webcamShadowBaseLayout.width > 0 &&
+			this.webcamShadowBaseLayout.height > 0 &&
+			this.webcamShadowLayers.every((layer) => layer.sprite !== null);
 
-			const shadowSize = Math.min(nextLayout.width, nextLayout.height);
-			const offsetY = shadowSize * layer.offsetScale * nextLayout.shadowStrength;
-			this.rasterizeShadowLayer(layer, {
-				x: 0,
-				y: 0,
+		if (nextLayout.shadowStrength <= 0) {
+			for (const layer of this.webcamShadowLayers) {
+				layer.container.visible = false;
+			}
+			this.webcamShadowBaseLayout = null;
+		} else if (canScaleCachedWebcamShadow && this.webcamShadowBaseLayout) {
+			const scaleX = nextLayout.width / this.webcamShadowBaseLayout.width;
+			const scaleY = nextLayout.height / this.webcamShadowBaseLayout.height;
+			for (const layer of this.webcamShadowLayers) {
+				layer.container.scale.set(scaleX, scaleY);
+				layer.container.visible = true;
+			}
+		} else {
+			for (const layer of this.webcamShadowLayers) {
+				layer.container.scale.set(1, 1);
+				const shadowSize = Math.min(nextLayout.width, nextLayout.height);
+				const offsetY = shadowSize * layer.offsetScale * nextLayout.shadowStrength;
+				this.rasterizeShadowLayer(layer, {
+					x: 0,
+					y: 0,
+					width: nextLayout.width,
+					height: nextLayout.height,
+					radius: nextLayout.radius,
+					offsetY,
+					alpha: layer.alphaScale * nextLayout.shadowStrength,
+					blur: Math.max(0, shadowSize * layer.blurScale * nextLayout.shadowStrength),
+				});
+			}
+			this.webcamShadowBaseLayout = {
 				width: nextLayout.width,
 				height: nextLayout.height,
-				radius: nextLayout.radius,
-				offsetY,
-				alpha: layer.alphaScale * nextLayout.shadowStrength,
-				blur: Math.max(0, shadowSize * layer.blurScale * nextLayout.shadowStrength),
-			});
+				shadowStrength: nextLayout.shadowStrength,
+			};
 		}
 
 		this.webcamLayoutCache = { ...nextLayout };
@@ -2903,6 +3058,10 @@ export class FrameRenderer {
 		if (!layoutCache) {
 			throw new Error("Renderer layout cache is unavailable");
 		}
+		// 首次拿到真实 maskRect 后重排非 blur 注解，修复 initialize 阶段因 layoutCache 为空导致的坐标错位
+		if (!this.annotationLayerBuiltWithLayout && (this.config.annotationRegions?.length ?? 0) > 0) {
+			await this.setupAnnotationLayer();
+		}
 
 		if (this.webcamForwardFrameSource || this.webcamVideoElement) {
 			await this.syncWebcamFrame(Math.max(0, this.currentVideoTime));
@@ -2957,10 +3116,77 @@ export class FrameRenderer {
 		await this.renderOutput(timeMs);
 	}
 
+	private ensureSceneBlurSnapshotTexture(): RenderTexture {
+		const targetWidth = Math.max(1, Math.ceil(this.config.width));
+		const targetHeight = Math.max(1, Math.ceil(this.config.height));
+		if (
+			this.sceneBlurSnapshotTexture &&
+			this.sceneBlurSnapshotTexture.width === targetWidth &&
+			this.sceneBlurSnapshotTexture.height === targetHeight
+		) {
+			return this.sceneBlurSnapshotTexture;
+		}
+		this.sceneBlurSnapshotTexture?.destroy(true);
+		this.sceneBlurSnapshotTexture = RenderTexture.create({
+			width: targetWidth,
+			height: targetHeight,
+			resolution: 1,
+		});
+		return this.sceneBlurSnapshotTexture;
+	}
+
 	private async renderOutput(timeMs: number): Promise<void> {
 		if (this.hasActiveBlurAnnotations(timeMs)) {
 			const annotationContainerVisible = this.annotationContainer?.visible ?? true;
 			const captionContainerVisible = this.captionContainer?.visible ?? true;
+
+			// 纯 GPU 模糊标注管线：将底层场景渲染至显存 RenderTexture，再由 BlurFilter + 圆角 Mask 直接合成到主输出画布
+			if (
+				this.blurAnnotationEntries.length > 0 &&
+				typeof this.app?.renderer?.render === "function"
+			) {
+				const snapshotTexture = this.ensureSceneBlurSnapshotTexture();
+				if (this.annotationContainer) {
+					this.annotationContainer.visible = false;
+				}
+				if (this.captionContainer) {
+					this.captionContainer.visible = false;
+				}
+
+				this.app.renderer.render({
+					container: this.app.stage,
+					target: snapshotTexture,
+					clear: true,
+				});
+
+				const cameraScale = Math.max(1e-4, this.animationState.appliedScale || 1);
+				const invScale = 1 / cameraScale;
+				const invX = -this.animationState.x * invScale;
+				const invY = -this.animationState.y * invScale;
+
+				for (const entry of this.blurAnnotationEntries) {
+					if (!entry.container.visible) {
+						continue;
+					}
+					if (entry.snapshotSprite.texture !== snapshotTexture) {
+						entry.snapshotSprite.texture = snapshotTexture;
+					}
+					entry.snapshotSprite.position.set(invX, invY);
+					entry.snapshotSprite.scale.set(invScale);
+					entry.blurFilter.strength = entry.baseStrength * cameraScale;
+				}
+
+				if (this.annotationContainer) {
+					this.annotationContainer.visible = annotationContainerVisible;
+				}
+				if (this.captionContainer) {
+					this.captionContainer.visible = captionContainerVisible;
+				}
+
+				this.outputCanvasOverride = null;
+				this.app.render();
+				return;
+			}
 
 			if (this.annotationContainer) {
 				this.annotationContainer.visible = false;
@@ -3185,7 +3411,54 @@ export class FrameRenderer {
 			throw new Error("Renderer not initialized");
 		}
 
-		return this.outputCanvasOverride ?? (this.app.canvas as HTMLCanvasElement);
+		return (this.outputCanvasOverride ?? this.app.canvas) as HTMLCanvasElement;
+	}
+
+	/**
+	 * 返回渲染画布（在 Worker 内为 `OffscreenCanvas`，主线程为 `HTMLCanvasElement`），供 `VideoFrame` 零拷贝构造。
+	 */
+	getOutputSurface(): Export2DCanvas {
+		if (!this.app) {
+			throw new Error("Renderer not initialized");
+		}
+
+		return (this.outputCanvasOverride ?? this.app.canvas) as Export2DCanvas;
+	}
+
+	/**
+	 * 按需提取当前帧 RGBA 像素（仅用于 GIF 编码或缩略图，MP4 导出不调用）。
+	 */
+	extractImageData(): ImageData | null {
+		const pixels = this.capturePixelsForNativeExport();
+		if (!pixels) {
+			return null;
+		}
+		const width = Math.max(1, Math.ceil(this.config.width));
+		const height = Math.max(1, Math.ceil(this.config.height));
+		const expectedBytes = width * height * 4;
+		if (pixels.byteLength < expectedBytes) {
+			return null;
+		}
+		const clamped = new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, expectedBytes);
+		return new ImageData(new Uint8ClampedArray(clamped), width, height);
+	}
+
+	/**
+	 * 将当前渲染帧编码为 PNG Data URL（优先使用 PixiJS GPU extract，兼容 WebGL/WebGPU 与 Worker OffscreenCanvas）。
+	 */
+	async toPngDataUrl(): Promise<string> {
+		if (
+			this.app &&
+			!this.outputCanvasOverride &&
+			typeof this.app.renderer?.extract?.base64 === "function"
+		) {
+			return await this.app.renderer.extract.base64({
+				target: this.app.stage,
+				format: "png",
+			});
+		}
+
+		return exportCanvasToPngDataUrl(this.getOutputSurface());
 	}
 
 	capturePixelsForNativeExport(): Uint8ClampedArray | null {
@@ -3227,6 +3500,11 @@ export class FrameRenderer {
 		for (const entry of this.annotationSprites) {
 			texturesToDestroy.add(entry.texture);
 		}
+		this.clearBlurAnnotationEntries();
+		if (this.sceneBlurSnapshotTexture) {
+			texturesToDestroy.add(this.sceneBlurSnapshotTexture);
+			this.sceneBlurSnapshotTexture = null;
+		}
 
 		if (this.cursorOverlay) {
 			this.cursorOverlay.destroy();
@@ -3243,8 +3521,7 @@ export class FrameRenderer {
 		this.motionBlurFilter?.destroy();
 		this.backgroundBlurFilter?.destroy();
 
-		destroyPixiApplication(this.app, "Lightning export renderer");
-
+		// PixiJS v8：必须在销毁 Application / WebGL/WebGPU 设备前先销毁所有纹理，避免 GPU 资源泄漏
 		for (const texture of texturesToDestroy) {
 			try {
 				texture.destroy(true);
@@ -3252,6 +3529,8 @@ export class FrameRenderer {
 				console.warn("[FrameRenderer] Failed to destroy texture during cleanup:", error);
 			}
 		}
+
+		destroyPixiApplication(this.app, "Lightning export renderer");
 
 		this.app = null;
 		this.backgroundContainer = null;
@@ -3280,6 +3559,10 @@ export class FrameRenderer {
 		this.webcamSprite = null;
 		this.webcamTextureSource = null;
 
+		this.cleanupBackgroundSource?.();
+		this.cleanupBackgroundSource = null;
+		this.backgroundVideoFrameStagingCanvas = null;
+		this.backgroundVideoFrameStagingCtx = null;
 		this.closeBackgroundDecodedFrame();
 		this.backgroundForwardFrameSource?.cancel();
 		void this.backgroundForwardFrameSource?.destroy();
@@ -3334,6 +3617,7 @@ export class FrameRenderer {
 		this.lastSyncedWebcamTime = null;
 		this.webcamRenderMode = "hidden";
 		this.webcamLayoutCache = null;
+		this.webcamShadowBaseLayout = null;
 		this.layoutCache = null;
 	}
 }

@@ -42,9 +42,16 @@ export class ForwardFrameSource {
 	private frameTimelineOffsetUs = 0;
 	private decodeCapacityWaiters = new Set<() => void>();
 
-	async initialize(videoUrl: string): Promise<ForwardFrameSourceMetadata> {
+	async initialize(
+		videoUrl: string,
+		options?: { wasmUrl?: string },
+	): Promise<ForwardFrameSourceMetadata> {
 		const resourceUrl = await resolveMediaResourceUrl(videoUrl);
-		const wasmUrl = new URL("./wasm/web-demuxer.wasm", window.location.href).href;
+		const baseHref =
+			typeof window !== "undefined" && window.location?.href
+				? window.location.href
+				: globalThis.location?.href || "http://localhost/";
+		const wasmUrl = options?.wasmUrl || new URL("./wasm/web-demuxer.wasm", baseHref).href;
 		const loadMediaInfo = async (source: string | File) => {
 			this.demuxer = new WebDemuxer({ wasmFilePath: wasmUrl });
 			await this.demuxer.load(source);
@@ -334,6 +341,13 @@ export class ForwardFrameSource {
 
 	async destroy(): Promise<void> {
 		this.cancelled = true;
+		// 先唤醒所有可能阻塞在解码背压或帧等待上的协程，防止 destroy() 在 await feedPromise 处死锁
+		this.notifyDecoderCapacityAvailable();
+		if (this.frameResolve) {
+			const resolve = this.frameResolve;
+			this.frameResolve = null;
+			resolve(null);
+		}
 
 		if (this.reader) {
 			try {

@@ -1,5 +1,6 @@
 #include "wgc_session.h"
 
+#include <d3d10.h>
 #include <windows.graphics.capture.interop.h>
 #include <Windows.Graphics.Capture.h>
 #include <dwmapi.h>
@@ -45,11 +46,12 @@ bool WgcSession::createD3DDevice() {
         D3D_FEATURE_LEVEL_11_0,
     };
 
+    // 优先启用 VIDEO_SUPPORT，以便 D3D11 VideoProcessor 与 Media Foundation DXGI 零拷贝硬编直接共享显存纹理
     HRESULT hr = D3D11CreateDevice(
         nullptr,
         D3D_DRIVER_TYPE_HARDWARE,
         nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         featureLevels,
         ARRAYSIZE(featureLevels),
         D3D11_SDK_VERSION,
@@ -58,8 +60,31 @@ bool WgcSession::createD3DDevice() {
         &d3dContext_);
 
     if (FAILED(hr)) {
+        std::cerr << "WARNING: D3D11CreateDevice with VIDEO_SUPPORT failed (0x"
+                  << std::hex << hr << std::dec
+                  << "), retrying with BGRA_SUPPORT only" << std::endl;
+        hr = D3D11CreateDevice(
+            nullptr,
+            D3D_DRIVER_TYPE_HARDWARE,
+            nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            featureLevels,
+            ARRAYSIZE(featureLevels),
+            D3D11_SDK_VERSION,
+            &d3dDevice_,
+            nullptr,
+            &d3dContext_);
+    }
+
+    if (FAILED(hr)) {
         std::cerr << "ERROR: D3D11CreateDevice failed: 0x" << std::hex << hr << std::endl;
         return false;
+    }
+
+    // WGC 自由线程采集回调与 Media Foundation 硬件 MFT 编码线程并发访问同一 D3D11 设备，必须开启多线程保护
+    ComPtr<ID3D10Multithread> multithread;
+    if (SUCCEEDED(d3dDevice_.As(&multithread)) && multithread) {
+        multithread->SetMultithreadProtected(TRUE);
     }
 
     return true;

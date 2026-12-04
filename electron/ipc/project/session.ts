@@ -70,7 +70,23 @@ export async function resolveRecordingSessionManifest(
 			};
 		}
 
-		const webcamPath = path.join(path.dirname(normalizedVideoPath), webcamFileName);
+		// 安全加固：禁止 manifest 通过 ../ 或绝对路径将任意目录文件注入白名单
+		const safeWebcamFileName = path.basename(webcamFileName);
+		if (
+			safeWebcamFileName !== webcamFileName ||
+			webcamFileName.includes("/") ||
+			webcamFileName.includes("\\") ||
+			webcamFileName === "." ||
+			webcamFileName === ".."
+		) {
+			return {
+				videoPath: normalizedVideoPath,
+				webcamPath: null,
+				timeOffsetMs: normalizeRecordingTimeOffsetMs(parsed.timeOffsetMs),
+			};
+		}
+
+		const webcamPath = path.join(path.dirname(normalizedVideoPath), safeWebcamFileName);
 		const webcamExists = await fs
 			.access(webcamPath, fsConstants.F_OK)
 			.then(() => true)

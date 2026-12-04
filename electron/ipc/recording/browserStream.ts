@@ -44,27 +44,54 @@ export function openBrowserRecording(ffmpeg: string, destination: string) {
 			),
 		);
 	});
-	// A failed muxer closes stdin; write callbacks report that error to the recorder.
-	child.stdin.on("error", () => {});
+	// 失败的混流器会关闭 stdin，写入回调会将该错误回传给录制器
+	child.stdin.on("error", () => {
+		// 忽略重复的管道错误，统一由 write 回调和 closed Promise 上报
+	});
 	return {
 		async append(chunk: ArrayBuffer) {
 			await new Promise<void>((resolve, reject) => {
-				child.stdin.write(Buffer.from(chunk), (error) =>
-					error ? reject(error) : resolve(),
-				);
+				let settled = false;
+				const finishWrite = (error?: Error | null) => {
+					if (settled) return;
+					settled = true;
+					child.stdin.off("drain", onDrain);
+					child.stdin.off("error", onPipeError);
+					if (error) reject(error);
+					else resolve();
+				};
+				const onDrain = () => finishWrite(null);
+				const onPipeError = (error: Error) => finishWrite(error);
+				const needsDrain = !child.stdin.write(Buffer.from(chunk), (error) => {
+					if (error) {
+						finishWrite(error);
+					} else if (!needsDrain) {
+						finishWrite(null);
+					}
+				});
+				if (needsDrain) {
+					// 尊重管道背压，防止高速录屏 chunk 在主进程内存无限堆积
+					child.stdin.once("drain", onDrain);
+					child.stdin.once("error", onPipeError);
+				}
 			});
 		},
 		async finish() {
 			child.stdin.end();
 			const error = await closed;
-			if (error) throw error;
+			if (error) {
+				await fs.rm(partial, { force: true }).catch(() => undefined);
+				throw error;
+			}
 			await fs.rename(partial, destination);
 			return destination;
 		},
 		async discard() {
-			child.kill();
+			if (child.exitCode === null && !child.killed) {
+				child.kill();
+			}
 			await closed;
-			await fs.rm(partial, { force: true });
+			await fs.rm(partial, { force: true }).catch(() => undefined);
 		},
 	};
 }

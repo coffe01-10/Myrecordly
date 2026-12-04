@@ -17,6 +17,46 @@ interface WorkerContext {
 
 const workerScope = self as unknown as WorkerContext;
 
+const HISTOGRAM_BINS = 4096;
+
+/** 在 Worker 线程中以 O(N) 直方图完成 99.5 分位归一化，彻底消除主线程 20 万元素 O(N log N) 排序卡顿 */
+function normalizePeaksInPlace(peaks: Float32Array): void {
+	const len = peaks.length;
+	if (len === 0) return;
+
+	let absMax = 0;
+	for (let i = 0; i < len; i += 1) {
+		const value = peaks[i];
+		if (value > absMax) absMax = value;
+	}
+	if (absMax <= 0) return;
+
+	const histogram = new Uint32Array(HISTOGRAM_BINS);
+	const invMax = (HISTOGRAM_BINS - 1) / absMax;
+	for (let i = 0; i < len; i += 1) {
+		const bin = Math.min(HISTOGRAM_BINS - 1, Math.max(0, Math.floor(peaks[i] * invMax)));
+		histogram[bin] += 1;
+	}
+
+	const targetCount = Math.floor(len * 0.995);
+	let cumulative = 0;
+	let percentileBin = HISTOGRAM_BINS - 1;
+	for (let b = 0; b < HISTOGRAM_BINS; b += 1) {
+		cumulative += histogram[b];
+		if (cumulative > targetCount) {
+			percentileBin = b;
+			break;
+		}
+	}
+
+	const robustMax = percentileBin > 0 ? (percentileBin / (HISTOGRAM_BINS - 1)) * absMax : absMax;
+	const scale = robustMax > 0 ? 1 / robustMax : 1 / absMax;
+	for (let i = 0; i < len; i += 1) {
+		const normalized = peaks[i] * scale;
+		peaks[i] = normalized > 1.0 ? 1.0 : normalized;
+	}
+}
+
 workerScope.onmessage = async (e: MessageEvent<WaveformWorkerRequest>) => {
 	if ("url" in e.data) {
 		const { requestId, url, samples } = e.data;
@@ -34,6 +74,9 @@ workerScope.onmessage = async (e: MessageEvent<WaveformWorkerRequest>) => {
 				return;
 			}
 			const result = await readLongTrackPeaks(input, samples);
+			if (result) {
+				normalizePeaksInPlace(result.peaks);
+			}
 			workerScope.postMessage(
 				{ requestId, ...result },
 				result ? [result.peaks.buffer as ArrayBuffer] : [],
@@ -62,22 +105,23 @@ workerScope.onmessage = async (e: MessageEvent<WaveformWorkerRequest>) => {
 		const total = firstChannel.length;
 		const blockSize = total / samples;
 
-		for (let i = 0; i < samples; i++) {
-			const start = Math.floor(i * blockSize);
-			const end = Math.min(total, Math.floor((i + 1) * blockSize));
-
-			let max = 0;
-			// Ensure we check at least one sample even if blockSize < 1
-			const actualEnd = Math.max(start + 1, end);
-
-			for (let j = start; j < actualEnd && j < total; j++) {
-				for (let c = 0; c < channels.length; c++) {
-					const val = Math.abs(channels[c][j]);
+		// 外层按声道连续遍历以提升 CPU Cache 局部性
+		for (let c = 0; c < channels.length; c += 1) {
+			const channelData = channels[c];
+			for (let i = 0; i < samples; i += 1) {
+				const start = Math.floor(i * blockSize);
+				const end = Math.min(total, Math.floor((i + 1) * blockSize));
+				const actualEnd = Math.min(total, Math.max(start + 1, end));
+				let max = result[i];
+				for (let j = start; j < actualEnd; j += 1) {
+					const val = Math.abs(channelData[j]);
 					if (val > max) max = val;
 				}
+				result[i] = max;
 			}
-			result[i] = max;
 		}
+
+		normalizePeaksInPlace(result);
 
 		workerScope.postMessage({ requestId, peaks: result, durationMs }, [result.buffer]);
 	} catch (err) {

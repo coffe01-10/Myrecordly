@@ -52,16 +52,25 @@ export function getPlayheadDisplayTime(
 
 /** Scrubbing a shared gutter selects the cut, which has no media duration. */
 export function getTimeAtClipSeam(time: number, clips: ClipPresentation[]): number {
-	for (const left of clips) {
-		const right = clips.find(({ span }) => span.start === left.span.end);
+	// O(C) 哈希索引替代 O(C^2) 嵌套查找，降低鼠标滑过时间轴的每帧 CPU 开销
+	const byStart = new Map<number, ClipPresentation>();
+	for (let i = 0; i < clips.length; i += 1) {
+		byStart.set(clips[i].span.start, clips[i]);
+	}
+	for (let i = 0; i < clips.length; i += 1) {
+		const left = clips[i];
+		const right = byStart.get(left.span.end);
 		if (right && time >= left.displaySpan.end && time <= right.displaySpan.start) {
 			return right.span.start;
 		}
 	}
-	const clip = clips.find(
-		({ displaySpan }) => time >= displaySpan.start && time <= displaySpan.end,
-	);
-	return clip ? mapSpanTime(time, clip.displaySpan, clip.span) : time;
+	for (let i = 0; i < clips.length; i += 1) {
+		const clip = clips[i];
+		if (time >= clip.displaySpan.start && time <= clip.displaySpan.end) {
+			return mapSpanTime(time, clip.displaySpan, clip.span);
+		}
+	}
+	return time;
 }
 
 /** Both sides of a cut share a timestamp, but occupy different visual edges. */

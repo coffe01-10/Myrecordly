@@ -3,8 +3,7 @@ import type { AudioPeaksData } from "../../timeline/core/timelineTypes";
 
 export const MAX_WAVEFORM_PEAKS = 200_000;
 
-// Keep short clips on Web Audio. Five minutes of stereo 48 kHz PCM already
-// consumes about 110 MiB before the worker copy.
+// 优先使用流式音轨解复用提取波形，避免把整部 4K 视频（数百 MB~数 GB）读入渲染主线程内存
 export async function readLongTrackPeaks(
 	input: Input,
 	requested: number,
@@ -12,7 +11,7 @@ export async function readLongTrackPeaks(
 	const track = await input.getPrimaryAudioTrack();
 	if (!track) throw new Error("No audio track");
 	const duration = await track.computeDuration();
-	if (!Number.isFinite(duration) || duration < 300 || !(await track.canDecode())) return null;
+	if (!Number.isFinite(duration) || duration <= 0 || !(await track.canDecode())) return null;
 	const count = Math.min(MAX_WAVEFORM_PEAKS, Math.max(requested, Math.floor(duration * 500)));
 	const peaks = new Float32Array(count);
 	let plane = new Float32Array(0);

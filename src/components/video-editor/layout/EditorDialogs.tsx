@@ -188,22 +188,25 @@ export function EditorDialogs({
 				</DialogContent>
 			</Dialog>
 
-			<Dashboard
-				open={projectBrowserOpen}
-				onOpenChange={setProjectBrowserOpen}
-				entries={projectLibraryEntries}
-				loading={projectLibraryLoading}
-				error={projectError}
-				onSignIn={onDashboardSignIn}
-				onDeleteProjects={onDeleteProjects}
-				onRenameProject={onRenameProject}
-				onShareProject={onShareProject}
-				accountLabel={accountLabel}
-				authToken={authToken}
-				cloudTimelineTarget={cloudTimelineTarget}
-				onImportFile={handleImportMediaOrProject}
-				onOpenProject={handleOpenProjectFromLibrary}
-			/>
+			{/* 仅在打开 Dashboard 时按需挂载，避免编辑/播放期 60-120Hz 陪跑全量 Dashboard Hooks 与子树 */}
+			{projectBrowserOpen ? (
+				<Dashboard
+					open={projectBrowserOpen}
+					onOpenChange={setProjectBrowserOpen}
+					entries={projectLibraryEntries}
+					loading={projectLibraryLoading}
+					error={projectError}
+					onSignIn={onDashboardSignIn}
+					onDeleteProjects={onDeleteProjects}
+					onRenameProject={onRenameProject}
+					onShareProject={onShareProject}
+					accountLabel={accountLabel}
+					authToken={authToken}
+					cloudTimelineTarget={cloudTimelineTarget}
+					onImportFile={handleImportMediaOrProject}
+					onOpenProject={handleOpenProjectFromLibrary}
+				/>
+			) : null}
 
 			<Dialog
 				open={nativeCaptureUnavailableModalOpen}

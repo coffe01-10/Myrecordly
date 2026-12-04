@@ -16,7 +16,9 @@ const executable = process.platform === "win32" ? "rclone.exe" : "rclone";
 try {
 	await fs.access(path.join(target, executable));
 	process.exit(0);
-} catch {}
+} catch {
+	// 运行时不存在，继续下载并解压
+}
 const temporaryRoot = path.resolve(".tmp");
 await fs.mkdir(temporaryRoot, { recursive: true });
 const temporary = await fs.mkdtemp(path.join(temporaryRoot, "cloud-runtime-"));

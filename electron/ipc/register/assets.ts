@@ -5,13 +5,17 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { app, ipcMain } from "electron";
 import { USER_DATA_PATH } from "../../appPaths";
-import { getAssetRootPath } from "../project/manager";
+import { getAssetRootPath, isAllowedLocalReadPath } from "../project/manager";
 import { normalizePath } from "../utils";
 
 export function registerAssetHandlers() {
 	async function resolveReadableLocalFilePath(filePath: string) {
 		const normalizedPath = normalizePath(filePath);
 		const resolvedPath = await fs.realpath(normalizedPath).catch(() => normalizedPath);
+		// 安全加固：强制执行本地读取白名单校验，防止通过 read-local-file 或缩略图接口任意读盘
+		if (!isAllowedLocalReadPath(normalizedPath) || !isAllowedLocalReadPath(resolvedPath)) {
+			throw new Error("Access to local file path is not allowed");
+		}
 		const stats = await fs.stat(resolvedPath);
 		if (!stats.isFile()) {
 			throw new Error("Path is not a readable file");

@@ -4,61 +4,129 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_WEBCAM_OVERLAY } from "../../components/video-editor/types";
 
 const {
-	cancelForwardFrameSourceMock,
-	destroyForwardFrameSourceMock,
-	getForwardFrameAtTimeMock,
+	renderTextureCreateMock,
+	blurFilterDestroyMock,
+	graphicsDestroyMock,
+	spriteDestroyMock,
+	containerDestroyMock,
 	initializeForwardFrameSourceMock,
-	resolveMediaElementSourceMock,
 } = vi.hoisted(() => ({
-	cancelForwardFrameSourceMock: vi.fn(),
-	destroyForwardFrameSourceMock: vi.fn(async () => undefined),
-	getForwardFrameAtTimeMock: vi.fn(async () => null),
-	initializeForwardFrameSourceMock: vi.fn(async () => undefined),
-	resolveMediaElementSourceMock: vi.fn(async () => ({
-		src: "blob:background",
-		revoke: vi.fn(),
+	renderTextureCreateMock: vi.fn((options?: { width?: number; height?: number }) => ({
+		width: options?.width ?? 1920,
+		height: options?.height ?? 1080,
+		destroy: vi.fn(),
 	})),
+	blurFilterDestroyMock: vi.fn(),
+	graphicsDestroyMock: vi.fn(),
+	spriteDestroyMock: vi.fn(),
+	containerDestroyMock: vi.fn(),
+	initializeForwardFrameSourceMock: vi.fn(async () => ({ duration: 5, streamDuration: 5 })),
 }));
 
-vi.mock("pixi.js", () => ({
-	Application: vi.fn(),
-	Container: vi.fn(),
-	Sprite: vi.fn(),
-	Graphics: vi.fn(),
-	BlurFilter: vi.fn(),
-	Texture: {
-		from: vi.fn(() => ({ destroy: vi.fn() })),
-	},
-}));
+vi.mock("pixi.js", () => {
+	class MockContainer {
+		children: unknown[] = [];
+		visible = true;
+		alpha = 1;
+		mask: unknown = null;
+		filters: unknown = null;
+		filterArea: unknown = null;
+		position = { x: 0, y: 0, set: vi.fn((x: number, y?: number) => {
+			this.position.x = x;
+			this.position.y = y ?? x;
+		}) };
+		scale = { x: 1, y: 1, set: vi.fn((x: number, y?: number) => {
+			this.scale.x = x;
+			this.scale.y = y ?? x;
+		}) };
+		addChild = vi.fn((child: unknown) => {
+			this.children.push(child);
+			return child;
+		});
+		addChildAt = vi.fn((child: unknown, index: number) => {
+			this.children.splice(index, 0, child);
+			return child;
+		});
+		removeChildren = vi.fn(() => {
+			this.children = [];
+		});
+		destroy = containerDestroyMock;
+	}
+
+	class MockGraphics extends MockContainer {
+		clear = vi.fn(() => this);
+		roundRect = vi.fn(() => this);
+		moveTo = vi.fn(() => this);
+		lineTo = vi.fn(() => this);
+		closePath = vi.fn(() => this);
+		fill = vi.fn(() => this);
+		override destroy = graphicsDestroyMock;
+	}
+
+	class MockSprite extends MockContainer {
+		texture: unknown;
+		anchor = { x: 0, y: 0, set: vi.fn((x: number, y?: number) => {
+			this.anchor.x = x;
+			this.anchor.y = y ?? x;
+		}) };
+		constructor(texture?: unknown) {
+			super();
+			this.texture = texture ?? { destroy: vi.fn(), source: { update: vi.fn() } };
+		}
+		override destroy = spriteDestroyMock;
+	}
+
+	class MockBlurFilter {
+		strength: number;
+		blur = 0;
+		quality = 4;
+		resolution = 1;
+		repeatEdgePixels = true;
+		constructor(options?: { strength?: number }) {
+			this.strength = options?.strength ?? 0;
+		}
+		destroy = blurFilterDestroyMock;
+	}
+
+	return {
+		Application: vi.fn(),
+		Container: MockContainer,
+		Graphics: MockGraphics,
+		Rectangle: class {
+			constructor(
+				public x: number,
+				public y: number,
+				public width: number,
+				public height: number,
+			) {}
+		},
+		RenderTexture: {
+			create: renderTextureCreateMock,
+		},
+		Sprite: MockSprite,
+		BlurFilter: MockBlurFilter,
+		Texture: {
+			EMPTY: { destroy: vi.fn(), source: { update: vi.fn() } },
+			from: vi.fn(() => ({
+				destroy: vi.fn(),
+				source: { resource: null, update: vi.fn() },
+			})),
+		},
+	};
+});
 
 vi.mock("pixi-filters/motion-blur", () => ({
 	MotionBlurFilter: vi.fn(),
+}));
+
+vi.mock("pixi-filters/zoom-blur", () => ({
+	ZoomBlurFilter: vi.fn(),
 }));
 
 vi.mock("@/lib/assetPath", () => ({
 	getAssetPath: vi.fn(async (value: string) => value),
 	getExportableVideoUrl: vi.fn(async (value: string) => value),
 	getRenderableAssetUrl: vi.fn((value: string) => value),
-}));
-
-vi.mock("@/components/video-editor/videoPlayback/zoomRegionUtils", () => ({
-	findDominantRegion: vi.fn(() => ({
-		region: null,
-		strength: 0,
-		blendedScale: 1,
-		transition: null,
-	})),
-}));
-
-vi.mock("@/components/video-editor/videoPlayback/zoomTransform", () => ({
-	applyZoomTransform: vi.fn(),
-	computeFocusFromTransform: vi.fn(() => ({ cx: 0.5, cy: 0.5 })),
-	computeZoomTransform: vi.fn(() => ({ scale: 1, x: 0, y: 0 })),
-	createMotionBlurState: vi.fn(() => ({})),
-}));
-
-vi.mock("./annotationRenderer", () => ({
-	renderAnnotations: vi.fn(),
 }));
 
 vi.mock("@/components/video-editor/videoPlayback/cursorRenderer", () => ({
@@ -71,202 +139,42 @@ vi.mock("@/components/video-editor/videoPlayback/cursorRenderer", () => ({
 		dotRadius: 28,
 		smoothingFactor: 0.18,
 		motionBlur: 0,
+		clickEffect: "none",
+		clickEffectColor: "#ffffff",
+		clickEffectScale: 1,
+		clickEffectOpacity: 0.5,
+		clickEffectDurationMs: 300,
 		clickBounce: 1,
+		clickBounceDuration: 150,
 		sway: 0,
 	},
 	preloadCursorAssets: vi.fn(async () => undefined),
+	hydrateWorkerCursorAssets: vi.fn(),
 }));
 
 vi.mock("./forwardFrameSource", () => ({
 	ForwardFrameSource: class {
-		cancel = cancelForwardFrameSourceMock;
-		destroy = destroyForwardFrameSourceMock;
-		getFrameAtTime = getForwardFrameAtTimeMock;
+		cancel = vi.fn();
+		destroy = vi.fn(async () => undefined);
+		getFrameAtTime = vi.fn(async () => null);
 		initialize = initializeForwardFrameSourceMock;
 	},
 }));
 
 vi.mock("./localMediaSource", () => ({
-	resolveMediaElementSource: resolveMediaElementSourceMock,
+	resolveMediaElementSource: vi.fn(async () => ({ src: "blob:media", revoke: vi.fn() })),
 }));
 
+import { Container } from "pixi.js";
 import { FrameRenderer } from "./frameRenderer";
+import { FrameRenderer as ModernFrameRenderer } from "./modernFrameRenderer";
 
-const rendererSource = readFileSync(
-	fileURLToPath(new URL("./frameRenderer.ts", import.meta.url)),
+const unifiedRendererSource = readFileSync(
+	fileURLToPath(new URL("./modernFrameRenderer.ts", import.meta.url)),
 	"utf8",
 );
 
-type MockFunction = ReturnType<typeof vi.fn>;
-type MockContext = {
-	beginPath: MockFunction;
-	moveTo: MockFunction;
-	lineTo: MockFunction;
-	closePath: MockFunction;
-	clip: MockFunction;
-	drawImage: MockFunction;
-	fillRect: MockFunction;
-	save: MockFunction;
-	restore: MockFunction;
-	translate: MockFunction;
-	scale: MockFunction;
-	clearRect: MockFunction;
-	filter: string;
-	fillStyle: string;
-};
-type MockCanvas = ReturnType<typeof createMockCanvas>;
-type FrameRendererTestAccess = {
-	webcamVideoElement: FakeVideoElement | null;
-	webcamSeekPromise: Promise<void> | null;
-	webcamFrameCacheCanvas: MockCanvas | null;
-	webcamFrameCacheCtx: CanvasRenderingContext2D | null;
-	lastSyncedWebcamTime: number | null;
-	currentVideoTime: number;
-	animationState: { appliedScale: number };
-	syncWebcamFrame: (targetTimeSec: number) => Promise<void>;
-	drawWebcamOverlay: (
-		outputCtx: CanvasRenderingContext2D,
-		outputWidth: number,
-		outputHeight: number,
-	) => void;
-};
-
-describe("FrameRenderer mask hierarchy", () => {
-	it("keeps the mask in the video wrapper when camera transforms change", () => {
-		expect(rendererSource).toContain(
-			"this.cameraContainer.addChild(this.videoEffectsContainer)",
-		);
-		expect(rendererSource).toContain("this.videoEffectsContainer.addChild(this.maskGraphics)");
-		expect(rendererSource).not.toContain("this.cameraContainer.addChild(this.maskGraphics)");
-	});
-});
-
-type Listener = {
-	callback: () => void;
-	once: boolean;
-};
-
-class FakeVideoElement {
-	duration: number;
-	readyState: number;
-	seeking = false;
-	videoWidth: number;
-	videoHeight: number;
-	muted = true;
-	preload = "auto";
-	playsInline = true;
-	src = "";
-
-	private currentTimeValue: number;
-	private listeners = new Map<string, Listener[]>();
-
-	constructor({
-		duration = 5,
-		currentTime = 0,
-		readyState = 2,
-		videoWidth = 1280,
-		videoHeight = 720,
-	}: {
-		duration?: number;
-		currentTime?: number;
-		readyState?: number;
-		videoWidth?: number;
-		videoHeight?: number;
-	} = {}) {
-		this.duration = duration;
-		this.currentTimeValue = currentTime;
-		this.readyState = readyState;
-		this.videoWidth = videoWidth;
-		this.videoHeight = videoHeight;
-	}
-
-	get currentTime() {
-		return this.currentTimeValue;
-	}
-
-	set currentTime(next: number) {
-		this.currentTimeValue = next;
-		this.seeking = true;
-		queueMicrotask(() => {
-			this.seeking = false;
-			this.dispatch("seeked");
-		});
-	}
-
-	addEventListener(
-		name: string,
-		callback: () => void,
-		options?: boolean | AddEventListenerOptions,
-	) {
-		const listeners = this.listeners.get(name) ?? [];
-		listeners.push({
-			callback,
-			once: !!(typeof options === "object" && options?.once),
-		});
-		this.listeners.set(name, listeners);
-	}
-
-	removeEventListener(name: string, callback: () => void) {
-		const listeners = this.listeners.get(name) ?? [];
-		this.listeners.set(
-			name,
-			listeners.filter((listener) => listener.callback !== callback),
-		);
-	}
-
-	load() {
-		// Intentional no-op for the mock video element.
-	}
-
-	pause() {
-		// Intentional no-op for the mock video element.
-	}
-
-	private dispatch(name: string) {
-		const listeners = [...(this.listeners.get(name) ?? [])];
-		if (listeners.length === 0) {
-			return;
-		}
-
-		for (const listener of listeners) {
-			listener.callback();
-			if (listener.once) {
-				this.removeEventListener(name, listener.callback);
-			}
-		}
-	}
-}
-
-function createMockContext() {
-	return {
-		beginPath: vi.fn(),
-		moveTo: vi.fn(),
-		lineTo: vi.fn(),
-		closePath: vi.fn(),
-		clip: vi.fn(),
-		drawImage: vi.fn(),
-		fillRect: vi.fn(),
-		save: vi.fn(),
-		restore: vi.fn(),
-		translate: vi.fn(),
-		scale: vi.fn(),
-		clearRect: vi.fn(),
-		filter: "",
-		fillStyle: "",
-	};
-}
-
-function createMockCanvas() {
-	const context = createMockContext();
-	return {
-		width: 0,
-		height: 0,
-		context,
-		getContext: vi.fn((_type?: string) => context as unknown as CanvasRenderingContext2D),
-	};
-}
-
-function createRenderer() {
+function createUnifiedRenderer(overrides: Partial<ConstructorParameters<typeof FrameRenderer>[0]> = {}) {
 	return new FrameRenderer({
 		width: 1920,
 		height: 1080,
@@ -276,331 +184,276 @@ function createRenderer() {
 		shadowIntensity: 0,
 		backgroundBlur: 0,
 		cropRegion: { x: 0, y: 0, width: 1, height: 1 },
-		webcam: {
-			...DEFAULT_WEBCAM_OVERLAY,
-			enabled: true,
-			mirror: false,
-			shadow: 0,
-		},
-		webcamUrl: "file:///tmp/webcam.webm",
+		webcam: { ...DEFAULT_WEBCAM_OVERLAY },
 		videoWidth: 1920,
 		videoHeight: 1080,
+		...overrides,
 	});
 }
 
-describe("FrameRenderer webcam export path", () => {
-	it("composites the background during a gap without source layers", async () => {
-		const renderer = createRenderer();
-		const camera = { visible: true };
-		const context = createMockContext();
-		const app = { stage: {}, renderer: { render: vi.fn() } };
-		const composite = vi.fn();
-		Object.assign(renderer, {
-			app,
-			cameraContainer: camera,
-			videoContainer: {},
-			compositeCtx: context,
-			compositeWithShadows: composite,
-		});
-		await renderer.renderFrame(null, 0, 0, 33333, 1500000);
-		expect(camera.visible).toBe(false);
-		expect(app.renderer.render).toHaveBeenCalledWith(app.stage);
-		expect(composite).toHaveBeenCalledWith(false);
-	});
-	const createdCanvases: ReturnType<typeof createMockCanvas>[] = [];
-
+describe("统一纯 GPU 导出合成器 (FrameRenderer)", () => {
 	beforeEach(() => {
-		createdCanvases.length = 0;
-
-		Object.assign(globalThis, {
-			window: globalThis,
-			requestAnimationFrame: (callback: FrameRequestCallback) => {
-				callback(0);
-				return 1;
-			},
-			cancelAnimationFrame: vi.fn(),
-			HTMLMediaElement: {
-				HAVE_CURRENT_DATA: 2,
-			},
-			document: {
-				createElement: vi.fn((tag: string) => {
-					if (tag === "video") {
-						return new FakeVideoElement();
-					}
-					if (tag !== "canvas") {
-						throw new Error(`Unexpected element requested in test: ${tag}`);
-					}
-
-					const canvas = createMockCanvas();
-					createdCanvases.push(canvas);
-					return canvas;
-				}),
-			},
-		});
-	});
-
-	it("clamps webcam sync seeks to the media duration", async () => {
-		const renderer = createRenderer() as unknown as FrameRendererTestAccess;
-		const webcamVideo = new FakeVideoElement({ duration: 4.5, currentTime: 0.25 });
-		renderer.webcamVideoElement = webcamVideo;
-
-		await renderer.syncWebcamFrame(12);
-
-		expect(webcamVideo.currentTime).toBe(4.5);
-		expect(renderer.lastSyncedWebcamTime).toBe(4.5);
-		expect(renderer.webcamSeekPromise).toBeNull();
-	});
-
-	it("subtracts stored webcam offsets during export sync", async () => {
-		const renderer = createRenderer() as unknown as FrameRendererTestAccess & {
-			config: { webcam?: { timeOffsetMs?: number } };
-		};
-		const webcamVideo = new FakeVideoElement({ duration: 10, currentTime: 0.25 });
-		renderer.webcamVideoElement = webcamVideo;
-		renderer.config.webcam = {
-			...(renderer.config.webcam ?? {}),
-			timeOffsetMs: 250,
-		};
-
-		await renderer.syncWebcamFrame(2);
-
-		expect(webcamVideo.currentTime).toBe(1.75);
-		expect(renderer.lastSyncedWebcamTime).toBe(1.75);
-		expect(renderer.webcamSeekPromise).toBeNull();
-	});
-
-	it("falls back to animation frame when requestVideoFrameCallback does not fire", async () => {
-		const renderer = createRenderer() as unknown as FrameRendererTestAccess;
-		const webcamVideo = new FakeVideoElement({
-			duration: 4.5,
-			currentTime: 0.25,
-		}) as FakeVideoElement & {
-			requestVideoFrameCallback?: (callback: () => void) => number;
-			cancelVideoFrameCallback?: (handle: number) => void;
-		};
-		webcamVideo.requestVideoFrameCallback = vi.fn(() => 7);
-		webcamVideo.cancelVideoFrameCallback = vi.fn();
-		renderer.webcamVideoElement = webcamVideo;
-
-		await renderer.syncWebcamFrame(1.5);
-
-		expect(webcamVideo.currentTime).toBe(1.5);
-		expect(renderer.lastSyncedWebcamTime).toBe(1.5);
-		expect(webcamVideo.requestVideoFrameCallback).toHaveBeenCalledTimes(1);
-		expect(webcamVideo.cancelVideoFrameCallback).not.toHaveBeenCalled();
-		expect(renderer.webcamSeekPromise).toBeNull();
-	});
-
-	it("uses the cached webcam frame when the live video is out of sync", () => {
-		const renderer = createRenderer() as unknown as FrameRendererTestAccess;
-		const outputContext = createMockContext();
-		const webcamVideo = new FakeVideoElement({
-			currentTime: 2,
-			readyState: 2,
-			videoWidth: 640,
-			videoHeight: 360,
-		});
-		const cachedFrameCanvas = createMockCanvas();
-		cachedFrameCanvas.width = 640;
-		cachedFrameCanvas.height = 360;
-
-		renderer.webcamVideoElement = webcamVideo;
-		renderer.webcamFrameCacheCanvas = cachedFrameCanvas;
-		renderer.webcamFrameCacheCtx = cachedFrameCanvas.getContext("2d");
-		renderer.lastSyncedWebcamTime = 1.5;
-		renderer.currentVideoTime = 2;
-		renderer.animationState.appliedScale = 1;
-
-		renderer.drawWebcamOverlay(outputContext as unknown as CanvasRenderingContext2D, 1280, 720);
-
-		const bubbleCanvas = createdCanvases[0];
-		expect(bubbleCanvas).toBeDefined();
-		expect((bubbleCanvas.context as MockContext).drawImage.mock.calls[0][0]).toBe(
-			cachedFrameCanvas,
-		);
-		expect((outputContext as MockContext).drawImage.mock.calls[0][0]).toBe(bubbleCanvas);
-	});
-
-	it("keeps drawing the cached webcam frame when the live element temporarily has no current data", () => {
-		const renderer = createRenderer() as unknown as FrameRendererTestAccess;
-		const outputContext = createMockContext();
-		const webcamVideo = new FakeVideoElement({
-			currentTime: 2,
-			readyState: 0,
-			videoWidth: 640,
-			videoHeight: 360,
-		});
-		const cachedFrameCanvas = createMockCanvas();
-		cachedFrameCanvas.width = 640;
-		cachedFrameCanvas.height = 360;
-
-		renderer.webcamVideoElement = webcamVideo;
-		renderer.webcamFrameCacheCanvas = cachedFrameCanvas;
-		renderer.webcamFrameCacheCtx = cachedFrameCanvas.getContext("2d");
-		renderer.lastSyncedWebcamTime = 2;
-		renderer.currentVideoTime = 2;
-		renderer.animationState.appliedScale = 1;
-
-		renderer.drawWebcamOverlay(outputContext as unknown as CanvasRenderingContext2D, 1280, 720);
-
-		const bubbleCanvas = createdCanvases[0];
-		expect(bubbleCanvas).toBeDefined();
-		expect((bubbleCanvas.context as MockContext).drawImage.mock.calls[0][0]).toBe(
-			cachedFrameCanvas,
-		);
-		expect((outputContext as MockContext).drawImage.mock.calls[0][0]).toBe(bubbleCanvas);
-	});
-
-	it("uses the live webcam frame and refreshes the cache when the video is synchronized", () => {
-		const renderer = createRenderer() as unknown as FrameRendererTestAccess;
-		const outputContext = createMockContext();
-		const webcamVideo = new FakeVideoElement({
-			currentTime: 2,
-			readyState: 2,
-			videoWidth: 800,
-			videoHeight: 600,
-		});
-
-		renderer.webcamVideoElement = webcamVideo;
-		renderer.lastSyncedWebcamTime = 2;
-		renderer.currentVideoTime = 2;
-		renderer.animationState.appliedScale = 1;
-
-		renderer.drawWebcamOverlay(outputContext as unknown as CanvasRenderingContext2D, 1280, 720);
-
-		const bubbleCanvas = createdCanvases[0];
-		const cacheCanvas = createdCanvases[1];
-		expect(cacheCanvas).toBeDefined();
-		expect((cacheCanvas.context as MockContext).drawImage.mock.calls[0][0]).toBe(webcamVideo);
-		expect((bubbleCanvas.context as MockContext).drawImage.mock.calls[0][0]).toBe(cacheCanvas);
-		expect((outputContext as MockContext).drawImage.mock.calls[0][0]).toBe(bubbleCanvas);
-	});
-
-	it("uses the live webcam frame when sync is correct on an offset webcam timeline", () => {
-		const renderer = createRenderer() as unknown as FrameRendererTestAccess & {
-			config: { webcam: { timeOffsetMs?: number } };
-		};
-		const outputContext = createMockContext();
-		const webcamVideo = new FakeVideoElement({
-			currentTime: 1.75,
-			readyState: 2,
-			videoWidth: 800,
-			videoHeight: 600,
-			duration: 10,
-		});
-
-		renderer.config.webcam = {
-			...renderer.config.webcam,
-			timeOffsetMs: 250,
-		};
-		renderer.webcamVideoElement = webcamVideo;
-		renderer.lastSyncedWebcamTime = 1.75;
-		renderer.currentVideoTime = 2;
-		renderer.animationState.appliedScale = 1;
-
-		renderer.drawWebcamOverlay(outputContext as unknown as CanvasRenderingContext2D, 1280, 720);
-
-		const bubbleCanvas = createdCanvases[0];
-		const cacheCanvas = createdCanvases[1];
-		expect(cacheCanvas).toBeDefined();
-		expect((cacheCanvas.context as MockContext).drawImage.mock.calls[0][0]).toBe(webcamVideo);
-		expect((bubbleCanvas.context as MockContext).drawImage.mock.calls[0][0]).toBe(cacheCanvas);
-		expect((outputContext as MockContext).drawImage.mock.calls[0][0]).toBe(bubbleCanvas);
-	});
-
-	it("reuses the webcam bubble canvas across frames", () => {
-		const renderer = createRenderer() as unknown as FrameRendererTestAccess;
-		const outputContext = createMockContext();
-		const webcamVideo = new FakeVideoElement({
-			currentTime: 2,
-			readyState: 2,
-			videoWidth: 800,
-			videoHeight: 600,
-		});
-
-		renderer.webcamVideoElement = webcamVideo;
-		renderer.lastSyncedWebcamTime = 2;
-		renderer.currentVideoTime = 2;
-		renderer.animationState.appliedScale = 1;
-
-		renderer.drawWebcamOverlay(outputContext as unknown as CanvasRenderingContext2D, 1280, 720);
-		renderer.drawWebcamOverlay(outputContext as unknown as CanvasRenderingContext2D, 1280, 720);
-
-		expect(createdCanvases).toHaveLength(2);
-	});
-
-	it("prefers decoder-backed sync for video wallpapers during export", async () => {
 		vi.clearAllMocks();
-		const renderer = new FrameRenderer({
-			width: 1920,
-			height: 1080,
-			wallpaper: "/wallpapers/wispysky.mp4",
-			zoomRegions: [],
-			showShadow: false,
-			shadowIntensity: 0,
-			backgroundBlur: 0,
-			cropRegion: { x: 0, y: 0, width: 1, height: 1 },
-			webcam: {
-				...DEFAULT_WEBCAM_OVERLAY,
-				enabled: false,
-			},
-			videoWidth: 1920,
-			videoHeight: 1080,
-		}) as unknown as {
-			setupBackground: () => Promise<void>;
-			backgroundForwardFrameSource: unknown;
-			backgroundVideoElement: FakeVideoElement | null;
-			backgroundSprite: MockCanvas | null;
-		};
-
-		await renderer.setupBackground();
-
-		expect(initializeForwardFrameSourceMock).toHaveBeenCalledWith("wallpapers/wispysky.mp4");
-		expect(resolveMediaElementSourceMock).not.toHaveBeenCalled();
-		expect(renderer.backgroundForwardFrameSource).toBeTruthy();
-		expect(renderer.backgroundVideoElement).toBeNull();
-		expect(renderer.backgroundSprite).toBeTruthy();
 	});
 
-	it("falls back to media-element sync when video wallpaper packet streaming fails", async () => {
-		vi.clearAllMocks();
-		initializeForwardFrameSourceMock.mockResolvedValue(undefined);
-		getForwardFrameAtTimeMock.mockRejectedValueOnce(
-			new Error("readAVPacket pipeline failed: Failed after 3 attempts"),
+	it("reports a failed video wallpaper decoder to the worker export fallback", async () => {
+		const url = "http://127.0.0.1:43210/video?path=C%3A%2Fwallpapers%2Fwispysky.mp4&token=test";
+		const failure = new Error("Wallpaper decoder unavailable");
+		initializeForwardFrameSourceMock.mockRejectedValueOnce(failure);
+		vi.stubGlobal("OffscreenCanvas", class {});
+		try {
+			const renderer = createUnifiedRenderer({ wallpaper: url }) as unknown as {
+				setupBackground(): Promise<void>;
+			};
+			await expect(renderer.setupBackground()).rejects.toBe(failure);
+			expect(initializeForwardFrameSourceMock).toHaveBeenCalledExactlyOnceWith(url);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it("frameRenderer.ts 已统一指向纯 GPU 合成核心，消除重复旧版管线", () => {
+		expect(FrameRenderer).toBe(ModernFrameRenderer);
+		expect(unifiedRendererSource).toContain(
+			"this.cameraContainer.addChild(this.videoEffectsContainer)",
 		);
-		resolveMediaElementSourceMock.mockResolvedValueOnce({
-			src: "blob:background-video",
-			revoke: vi.fn(),
-		});
-		const renderer = new FrameRenderer({
-			width: 1920,
-			height: 1080,
-			wallpaper: "/wallpapers/wispysky.mp4",
-			zoomRegions: [],
-			showShadow: false,
-			shadowIntensity: 0,
-			backgroundBlur: 0,
-			cropRegion: { x: 0, y: 0, width: 1, height: 1 },
-			webcam: {
-				...DEFAULT_WEBCAM_OVERLAY,
-				enabled: false,
-			},
-			videoWidth: 1920,
-			videoHeight: 1080,
+		expect(unifiedRendererSource).toContain(
+			"this.videoEffectsContainer.addChild(this.videoMaskGraphics)",
+		);
+		expect(unifiedRendererSource).not.toContain(
+			"this.cameraContainer.addChild(this.videoMaskGraphics)",
+		);
+	});
+
+	it("WebGL2 后端直接上传主视频与背景 VideoFrame，零 2D Staging 画布拷贝", async () => {
+		const renderer = createUnifiedRenderer() as unknown as {
+			rendererBackend: "webgl" | "webgpu";
+			sceneVideoFrameStagingCanvas: unknown;
+			backgroundVideoFrameStagingCanvas: unknown;
+			resolveDetachedVideoFrameSource: (
+				frame: VideoFrame,
+				kind: "scene" | "background",
+				w: number,
+				h: number,
+			) => Promise<unknown>;
+		};
+		renderer.rendererBackend = "webgl";
+		const fakeFrame = { displayWidth: 3840, displayHeight: 2160, timestamp: 16667 } as VideoFrame;
+
+		const sceneSource = await renderer.resolveDetachedVideoFrameSource(
+			fakeFrame,
+			"scene",
+			3840,
+			2160,
+		);
+		const bgSource = await renderer.resolveDetachedVideoFrameSource(
+			fakeFrame,
+			"background",
+			3840,
+			2160,
+		);
+
+		expect(sceneSource).toBe(fakeFrame);
+		expect(bgSource).toBe(fakeFrame);
+		expect(renderer.sceneVideoFrameStagingCanvas).toBeNull();
+		expect(renderer.backgroundVideoFrameStagingCanvas).toBeNull();
+	});
+
+	it("Blur 标注走纯 GPU RenderTexture + BlurFilter，无需 4K Canvas2D 回读并对齐缩放矩阵", async () => {
+		const renderer = createUnifiedRenderer({
+			annotationRegions: [
+				{
+					id: "blur-1",
+					startMs: 0,
+					endMs: 2000,
+					type: "blur",
+					content: "",
+					position: { x: 10, y: 20 },
+					size: { width: 30, height: 25 },
+					style: {
+						color: "#ffffff",
+						backgroundColor: "transparent",
+						fontSize: 24,
+						fontFamily: "Inter",
+						fontWeight: "normal",
+						fontStyle: "normal",
+						textDecoration: "none",
+						textAlign: "left",
+						borderRadius: 12,
+					},
+					blurIntensity: 18,
+					blurColor: "rgba(0, 0, 0, 0.2)",
+					zIndex: 1,
+				},
+			],
 		}) as unknown as {
-			setupBackground: () => Promise<void>;
-			syncBackgroundFrame: (timeSeconds: number) => Promise<void>;
-			backgroundForwardFrameSource: unknown;
-			backgroundVideoElement: FakeVideoElement | null;
+			app: {
+				canvas: unknown;
+				stage: unknown;
+				render: ReturnType<typeof vi.fn>;
+				renderer: { render: ReturnType<typeof vi.fn> };
+			};
+			annotationContainer: Container;
+			captionContainer: Container;
+			animationState: { appliedScale: number; x: number; y: number };
+			blurAnnotationEntries: Array<{
+				container: { visible: boolean };
+				snapshotSprite: {
+					texture: unknown;
+					position: { x: number; y: number };
+					scale: { x: number; y: number };
+				};
+				blurFilter: { strength: number };
+			}>;
+			outputCanvasOverride: unknown;
+			setupAnnotationLayer: () => Promise<void>;
+			updateAnnotationLayer: (ms: number) => void;
+			renderOutput: (ms: number) => Promise<void>;
 		};
 
-		await renderer.setupBackground();
-		await expect(renderer.syncBackgroundFrame(1)).resolves.toBeUndefined();
+		const gpuRender = vi.fn();
+		const appRender = vi.fn();
+		renderer.app = {
+			canvas: {},
+			stage: {},
+			render: appRender,
+			renderer: { render: gpuRender },
+		};
+		renderer.annotationContainer = new Container();
+		renderer.captionContainer = new Container();
+		renderer.animationState = { appliedScale: 2, x: -400, y: -200 };
 
-		expect(cancelForwardFrameSourceMock).toHaveBeenCalled();
-		expect(destroyForwardFrameSourceMock).toHaveBeenCalled();
-		expect(resolveMediaElementSourceMock).toHaveBeenCalledWith("wallpapers/wispysky.mp4");
-		expect(renderer.backgroundForwardFrameSource).toBeNull();
-		expect(renderer.backgroundVideoElement).toBeTruthy();
+		await renderer.setupAnnotationLayer();
+		expect(renderer.blurAnnotationEntries).toHaveLength(1);
+
+		renderer.updateAnnotationLayer(500);
+		await renderer.renderOutput(500);
+
+		expect(renderTextureCreateMock).toHaveBeenCalledTimes(1);
+		expect(gpuRender).toHaveBeenCalledTimes(1);
+		expect(appRender).toHaveBeenCalledTimes(1);
+		expect(renderer.outputCanvasOverride).toBeNull();
+		// 验证逆向相机变换：scale = 1/2 = 0.5, x = -(-400)*0.5 = 200, y = -(-200)*0.5 = 100
+		const blurEntry = renderer.blurAnnotationEntries[0];
+		expect(blurEntry.snapshotSprite.scale.x).toBeCloseTo(0.5);
+		expect(blurEntry.snapshotSprite.position.x).toBeCloseTo(200);
+		expect(blurEntry.snapshotSprite.position.y).toBeCloseTo(100);
+		expect(blurEntry.blurFilter.strength).toBeCloseTo(36);
+	});
+
+	it("Webcam 缩放动画期复用基准阴影贴图仅修改 GPU scale，消除逐帧 2D 阴影重光栅化", () => {
+		const renderer = createUnifiedRenderer() as unknown as {
+			webcamRootContainer: Container;
+			webcamSprite: {
+				anchor: { set: ReturnType<typeof vi.fn> };
+				position: { set: ReturnType<typeof vi.fn> };
+				scale: { set: ReturnType<typeof vi.fn> };
+			};
+			webcamMaskGraphics: {
+				clear: ReturnType<typeof vi.fn>;
+				moveTo: ReturnType<typeof vi.fn>;
+				lineTo: ReturnType<typeof vi.fn>;
+				closePath: ReturnType<typeof vi.fn>;
+				fill: ReturnType<typeof vi.fn>;
+			};
+			webcamShadowLayers: Array<{
+				container: Container;
+				sprite: unknown;
+				offsetScale: number;
+				alphaScale: number;
+				blurScale: number;
+			}>;
+			rasterizeShadowLayer: ReturnType<typeof vi.fn>;
+			applyWebcamLayout: (layout: {
+				sourceWidth: number;
+				sourceHeight: number;
+				width: number;
+				height: number;
+				positionX: number;
+				positionY: number;
+				radius: number;
+				shadowStrength: number;
+				mirror: boolean;
+			}) => void;
+		};
+
+		const shadowLayerContainer = new Container();
+		const rasterizeSpy = vi.fn((layer: { sprite: unknown }) => {
+			layer.sprite = {};
+		});
+		renderer.webcamRootContainer = new Container();
+		renderer.webcamSprite = {
+			anchor: { set: vi.fn() },
+			position: { set: vi.fn() },
+			scale: { set: vi.fn() },
+		};
+		renderer.webcamMaskGraphics = {
+			clear: vi.fn(),
+			moveTo: vi.fn(),
+			lineTo: vi.fn(),
+			closePath: vi.fn(),
+			fill: vi.fn(),
+		};
+		renderer.webcamShadowLayers = [
+			{
+				container: shadowLayerContainer,
+				sprite: null,
+				offsetScale: 0.04,
+				alphaScale: 0.35,
+				blurScale: 0.1,
+			},
+		];
+		renderer.rasterizeShadowLayer = rasterizeSpy;
+
+		// 首帧按基准尺寸光栅化一次
+		renderer.applyWebcamLayout({
+			sourceWidth: 1280,
+			sourceHeight: 720,
+			width: 400,
+			height: 225,
+			positionX: 1480,
+			positionY: 820,
+			radius: 24,
+			shadowStrength: 0.6,
+			mirror: false,
+		});
+		expect(rasterizeSpy).toHaveBeenCalledTimes(1);
+
+		// Zoom 期间尺寸变为 1.5x，仅更新 GPU scale，不再重绘 2D 阴影
+		renderer.applyWebcamLayout({
+			sourceWidth: 1280,
+			sourceHeight: 720,
+			width: 600,
+			height: 337.5,
+			positionX: 1280,
+			positionY: 700,
+			radius: 36,
+			shadowStrength: 0.6,
+			mirror: false,
+		});
+		expect(rasterizeSpy).toHaveBeenCalledTimes(1);
+		expect(shadowLayerContainer.scale.x).toBeCloseTo(1.5);
+		expect(shadowLayerContainer.scale.y).toBeCloseTo(1.5);
+	});
+
+	it("toPngDataUrl 优先走 PixiJS GPU extract，保证 preserveDrawingBuffer=false 下缩略图不透明", async () => {
+		const renderer = createUnifiedRenderer() as unknown as {
+			app: {
+				stage: unknown;
+				renderer: { extract: { base64: ReturnType<typeof vi.fn> } };
+			};
+			toPngDataUrl: () => Promise<string>;
+		};
+		const base64Spy = vi.fn(async () => "data:image/png;base64,GPU_OK");
+		renderer.app = {
+			stage: { id: "stage" },
+			renderer: { extract: { base64: base64Spy } },
+		};
+
+		await expect(renderer.toPngDataUrl()).resolves.toBe("data:image/png;base64,GPU_OK");
+		expect(base64Spy).toHaveBeenCalledWith({
+			target: renderer.app.stage,
+			format: "png",
+		});
 	});
 });

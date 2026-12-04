@@ -23,7 +23,7 @@ export async function handleReact(request, env, shareCode) {
   const { timestamp, emoji } = body;
   const allowedEmojis = ['👍', '❤️', '😂', '😮', '🔥', '👏'];
   if (!allowedEmojis.includes(emoji)) return errorResponse('Invalid emoji');
-  if (typeof timestamp !== 'number' || timestamp < 0) return errorResponse('Invalid timestamp');
+  if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp < 0) return errorResponse('Invalid timestamp');
 
   // Rate limit: 50 reactions per IP per video
   const clientIP = request.headers.get('CF-Connecting-IP') || 'unknown';
@@ -74,12 +74,12 @@ export async function handleComment(request, env, shareCode) {
 
   const body = await request.json();
   const { timestamp, text, author_name: authorName } = body;
-  if (typeof timestamp !== 'number' || timestamp < 0) return errorResponse('Invalid timestamp');
+  if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp < 0) return errorResponse('Invalid timestamp');
   if (!authorName || typeof authorName !== 'string' || authorName.trim().length === 0) {
     return errorResponse('Display name is required');
   }
   if (authorName.length > 100) return errorResponse('Display name is too long');
-  if (!text || text.trim().length === 0) return errorResponse('Text is required');
+  if (typeof text !== 'string' || text.trim().length === 0) return errorResponse('Text is required');
   if (text.length > 2000) return errorResponse('Text too long');
 
   // Rate limit: 5 comments per IP per 5 minutes

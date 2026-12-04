@@ -19,6 +19,8 @@ const exportStreamSessions = new Map<string, ExportStreamSession>();
 
 const EXTENSION_ALLOWLIST = /^[a-z0-9]{1,8}$/;
 const SESSION_DIR_PREFIX = "recordly-export-";
+// 导出流最大安全写入偏移上限（64 GiB），防止恶意 position 触发稀疏文件炸弹
+const MAX_EXPORT_STREAM_POSITION = 64 * 1024 * 1024 * 1024;
 
 // Paths that the export pipeline itself produced (stream temp files plus any
 // successor temp files returned by main-process helpers such as
@@ -101,6 +103,19 @@ export async function writeToExportStream(
 
 	if (session.aborted) {
 		throw new Error("Export stream was aborted");
+	}
+
+	if (
+		typeof position !== "number" ||
+		!Number.isSafeInteger(position) ||
+		position < 0 ||
+		position > MAX_EXPORT_STREAM_POSITION
+	) {
+		throw new Error(`Invalid export stream write position: ${String(position)}`);
+	}
+
+	if (!(chunk instanceof Uint8Array)) {
+		throw new Error("Invalid export stream chunk payload");
 	}
 
 	// Serialize writes against the session to keep byte counters consistent when

@@ -229,6 +229,15 @@ async function ensureNamedProjectSaveDoesNotOverwriteDifferentProject(
 	}
 }
 
+function captureProjectSelection() {
+	const projectPath = currentProjectPath;
+	const videoPath = currentVideoPath;
+	return {
+		projectPath,
+		isCurrent: () => currentProjectPath === projectPath && currentVideoPath === videoPath,
+	};
+}
+
 export function registerProjectHandlers() {
 	ipcMain.handle("rename-library-project", async (_, source: string, name: string) => {
 		try {
@@ -474,6 +483,7 @@ export function registerProjectHandlers() {
 			existingProjectPath?: string,
 			thumbnailDataUrl?: string | null,
 		) => {
+			const selection = captureProjectSelection();
 			try {
 				const projectsDir = await getProjectsDir();
 				const preparedProject = ensureProjectDataHasProjectId(projectData);
@@ -491,7 +501,13 @@ export function registerProjectHandlers() {
 						trustedExistingProjectPath,
 						JSON.stringify(preparedProject.projectData, null, 2),
 					);
-					setCurrentProjectPath(trustedExistingProjectPath);
+					if (
+						selection.isCurrent() &&
+						(!selection.projectPath ||
+							normalizePath(selection.projectPath) === trustedExistingProjectPath)
+					) {
+						setCurrentProjectPath(trustedExistingProjectPath);
+					}
 					const warning = await updateSavedProjectMetadata(
 						trustedExistingProjectPath,
 						thumbnailDataUrl,
@@ -543,7 +559,7 @@ export function registerProjectHandlers() {
 					result.filePath,
 					JSON.stringify(preparedProject.projectData, null, 2),
 				);
-				setCurrentProjectPath(result.filePath);
+				if (selection.isCurrent()) setCurrentProjectPath(result.filePath);
 				const warning = await updateSavedProjectMetadata(result.filePath, thumbnailDataUrl);
 
 				return {
@@ -572,8 +588,17 @@ export function registerProjectHandlers() {
 			projectName: string,
 			thumbnailDataUrl?: string | null,
 			mode?: unknown,
+			expectedProjectPath?: string | null,
 		) => {
+			const selection = captureProjectSelection();
 			try {
+				if (
+					expectedProjectPath !== undefined &&
+					(expectedProjectPath ? normalizePath(expectedProjectPath) : null) !==
+						(selection.projectPath ? normalizePath(selection.projectPath) : null)
+				) {
+					return { success: false, canceled: true };
+				}
 				const normalizedProjectName = normalizeProjectSaveName(projectName);
 				if (!normalizedProjectName) {
 					return {
@@ -584,8 +609,8 @@ export function registerProjectHandlers() {
 
 				const projectsDir = await getProjectsDir();
 				const namedSaveMode = normalizeNamedProjectSaveMode(mode);
-				const activeProjectPath = isTrustedProjectPath(currentProjectPath)
-					? currentProjectPath
+				const activeProjectPath = isTrustedProjectPath(selection.projectPath)
+					? selection.projectPath
 					: null;
 				const targetProjectPath = path.join(
 					projectsDir,
@@ -659,7 +684,7 @@ export function registerProjectHandlers() {
 					},
 				);
 
-				setCurrentProjectPath(targetProjectPath);
+				if (selection.isCurrent()) setCurrentProjectPath(targetProjectPath);
 
 				return {
 					success: true,
@@ -755,6 +780,7 @@ export function registerProjectHandlers() {
 	ipcMain.handle(
 		"create-project-file",
 		async (_, projectData: unknown, thumbnailDataUrl?: string | null) => {
+			const selection = captureProjectSelection();
 			try {
 				const prepared = ensureProjectDataHasProjectId(projectData);
 				const target = await createUntitledProject(
@@ -762,7 +788,7 @@ export function registerProjectHandlers() {
 					JSON.stringify(prepared.projectData, null, 2),
 					t("project.untitled", "Untitled Project"),
 				);
-				setCurrentProjectPath(target);
+				if (selection.isCurrent() && !selection.projectPath) setCurrentProjectPath(target);
 				const warning = await updateSavedProjectMetadata(target, thumbnailDataUrl);
 				return { success: true, path: target, projectId: prepared.projectId, warning };
 			} catch (error) {

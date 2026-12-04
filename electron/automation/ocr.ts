@@ -47,8 +47,24 @@ export function readScreenText(imagePaths: string[], signal: AbortSignal): Promi
 			],
 			{ windowsHide: true, signal, maxBuffer: 20 * 1024 * 1024, encoding: "utf8" },
 			(error, stdout, stderr) => {
-				if (error) reject(new Error(stderr.trim() || error.message));
-				else resolve(JSON.parse(stdout.replace(/^\uFEFF/, "")) as string[]);
+				if (error) {
+					reject(new Error(stderr.trim() || error.message));
+					return;
+				}
+				try {
+					const parsed = JSON.parse(stdout.replace(/^\uFEFF/, ""));
+					if (!Array.isArray(parsed)) {
+						reject(new Error("Windows OCR returned an unexpected payload"));
+						return;
+					}
+					resolve(parsed as string[]);
+				} catch (parseError) {
+					reject(
+						new Error(
+							`Failed to parse Windows OCR output: ${parseError instanceof Error ? parseError.message : String(parseError)}`,
+						),
+					);
+				}
 			},
 		);
 		child.stdin!.end(JSON.stringify(imagePaths));

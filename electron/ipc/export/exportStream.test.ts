@@ -115,6 +115,22 @@ describe("exportStream", () => {
 		expect(isOwnedExportPath(tempPath)).toBe(true);
 	});
 
+	it("rejects negative, non-integer, or oversized sparse-file write offsets", async () => {
+		const { streamId, tempPath } = await openExportStream();
+		openedTempPaths.push(tempPath);
+
+		await expect(writeToExportStream(streamId, -1, new Uint8Array([1]))).rejects.toThrow(
+			"Invalid export stream write position",
+		);
+		await expect(writeToExportStream(streamId, 1.5, new Uint8Array([1]))).rejects.toThrow(
+			"Invalid export stream write position",
+		);
+		await expect(writeToExportStream(streamId, 1e15, new Uint8Array([1]))).rejects.toThrow(
+			"Invalid export stream write position",
+		);
+		await closeExportStream(streamId, { abort: true });
+	});
+
 	it("rejects writes after the stream has been aborted", async () => {
 		const { streamId, tempPath } = await openExportStream();
 		openedTempPaths.push(tempPath);

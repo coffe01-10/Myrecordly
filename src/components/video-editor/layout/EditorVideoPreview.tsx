@@ -25,7 +25,6 @@ type Props = {
 	playbackRef: RefObject<VideoPlaybackRef | null>;
 	currentTime: number;
 	isPlaying: boolean;
-	previewVolume: number;
 	suspendRendering: boolean;
 	appearance: ReturnType<typeof useAppearanceState>;
 	timeline: ReturnType<typeof useTimelineState>;
@@ -48,7 +47,6 @@ export function EditorVideoPreview({
 	playbackRef,
 	currentTime,
 	isPlaying,
-	previewVolume,
 	suspendRendering,
 	appearance,
 	timeline,
@@ -127,11 +125,7 @@ export function EditorVideoPreview({
 			cursorClickBounce={appearance.cursorClickBounce}
 			cursorClickBounceDuration={appearance.cursorClickBounceDuration}
 			cursorSway={appearance.cursorSway}
-			volume={
-				audio.shouldMutePreviewVideo || audio.isCurrentClipMuted
-					? 0
-					: Math.max(0, Math.min(1, previewVolume * audio.embeddedSourcePreviewGain))
-			}
+			getClipVolume={audio.getEmbeddedPreviewVolume}
 			suspendRendering={suspendRendering}
 			{...handlers}
 		/>

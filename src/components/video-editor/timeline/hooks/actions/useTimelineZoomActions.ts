@@ -10,6 +10,7 @@ interface UseTimelineZoomActionsParams {
 		videoDuration: number;
 		totalMs: number;
 		currentTimeMs: number;
+		getCurrentTimeMs?: () => number;
 	};
 	regions: {
 		zoom: ZoomRegion[];
@@ -35,7 +36,7 @@ export function useTimelineZoomActions({
 	onZoomAdded,
 	onZoomSuggested,
 }: UseTimelineZoomActionsParams) {
-	const { videoDuration, totalMs, currentTimeMs } = timeline;
+	const { videoDuration, totalMs, currentTimeMs, getCurrentTimeMs } = timeline;
 	const { zoom: zoomRegions, clip: clipRegions } = regions;
 	const { disableSuggestedZooms } = options;
 	const t = useScopedT("timeline");
@@ -106,8 +107,8 @@ export function useTimelineZoomActions({
 			return;
 		}
 
-		addZoomAtMs(currentTimeMs);
-	}, [videoDuration, totalMs, currentTimeMs, addZoomAtMs]);
+		addZoomAtMs(getCurrentTimeMs ? getCurrentTimeMs() : currentTimeMs);
+	}, [videoDuration, totalMs, currentTimeMs, getCurrentTimeMs, addZoomAtMs]);
 
 	const handleSuggestZooms = useCallback(() => {
 		if (!videoDuration || videoDuration === 0 || totalMs === 0) {

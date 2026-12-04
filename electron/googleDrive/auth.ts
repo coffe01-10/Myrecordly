@@ -336,32 +336,43 @@ export class GoogleDesktopAuth {
 			);
 		const version = this.version;
 		if (session.expiresAt <= Date.now() + 60000) {
-			this.refreshing ??= (async () => {
-				try {
-					const tokens = await this.exchange(this.client!, {
-						grant_type: "refresh_token",
-						refresh_token: session.refreshToken,
-					});
-					this.assertCurrent(version, session.user.id);
-					session.accessToken = tokens.access_token;
-					session.expiresAt = Date.now() + tokens.expires_in * 1000;
-					if (tokens.refresh_token) session.refreshToken = tokens.refresh_token;
-					await this.persist(session, version);
-					return tokens.access_token;
-				} catch (error) {
-					if (
-						version === this.version &&
-						error instanceof GoogleError &&
-						error.code === "RECONNECT_REQUIRED"
-					) {
-						this.reconnect = true;
-						this.changed();
+			if (!this.refreshing) {
+				let refreshPromise: Promise<string> | undefined;
+				refreshPromise = (async () => {
+					try {
+						const tokens = await this.exchange(this.client!, {
+							grant_type: "refresh_token",
+							refresh_token: session.refreshToken,
+						});
+						this.assertCurrent(version, session.user.id);
+						session.accessToken = tokens.access_token;
+						const expiresInSec =
+							typeof tokens.expires_in === "number" && Number.isFinite(tokens.expires_in) && tokens.expires_in > 0
+								? tokens.expires_in
+								: 3600;
+						session.expiresAt = Date.now() + expiresInSec * 1000;
+						if (tokens.refresh_token) session.refreshToken = tokens.refresh_token;
+						await this.persist(session, version);
+						return tokens.access_token;
+					} catch (error) {
+						if (
+							version === this.version &&
+							error instanceof GoogleError &&
+							error.code === "RECONNECT_REQUIRED"
+						) {
+							this.reconnect = true;
+							this.changed();
+						}
+						throw error;
+					} finally {
+						// 仅清理自身对应的 Promise，避免登出并切换新账号时误清正在进行的新刷新任务
+						if (this.refreshing === refreshPromise) {
+							this.refreshing = undefined;
+						}
 					}
-					throw error;
-				} finally {
-					this.refreshing = undefined;
-				}
-			})();
+				})();
+				this.refreshing = refreshPromise;
+			}
 			await this.refreshing;
 		}
 		this.assertCurrent(version, session.user.id);

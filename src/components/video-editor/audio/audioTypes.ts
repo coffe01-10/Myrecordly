@@ -22,3 +22,10 @@ export interface SourceAudioTrackWithPeaks extends SourceAudioTrackMetaItem {
 
 export const SOURCE_AUDIO_FALLBACK_TOAST_ID = "source-audio-fallback-error";
 export const SOURCE_AUDIO_NORMALIZE_GAIN = 1.35;
+
+export function getSourceAudioPreviewGain(settings: SourceAudioTrackSettings, trackId: string) {
+	const track = settings[trackId];
+	if (!track) return 1;
+	const normalizeGain = track.normalize ? SOURCE_AUDIO_NORMALIZE_GAIN : 1;
+	return Math.max(0, Math.min(1, track.volume * normalizeGain));
+}

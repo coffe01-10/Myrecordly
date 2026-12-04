@@ -261,7 +261,7 @@ export function useProjectLibraryController({
 					undefined,
 					frameTimestampUs,
 				);
-				return frameRenderer.getCanvas().toDataURL("image/png");
+				return await frameRenderer.toPngDataUrl();
 			} catch (thumbnailRenderError) {
 				console.warn(
 					"Unable to render thumbnail from composed frame:",

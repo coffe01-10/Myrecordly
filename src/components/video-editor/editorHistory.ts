@@ -97,29 +97,28 @@ export function recordEditorHistorySnapshot(
 		maxEntries?: number;
 	} = {},
 ): EditorHistoryRecordResult {
-	const clonedSnapshot = cloneEditorHistorySnapshot(snapshot);
-
 	if (!stack.current) {
-		stack.current = clonedSnapshot;
+		stack.current = cloneEditorHistorySnapshot(snapshot);
 		return "initialized";
 	}
 
 	if (options.applyingHistory) {
-		stack.current = clonedSnapshot;
+		stack.current = cloneEditorHistorySnapshot(snapshot);
 		return "applied";
 	}
 
+	// 先比对再深拷贝：状态未变时零 structuredClone 分配；写入 past 直接转移已拥有的 current 引用，开销减半
 	if (areEditorHistorySnapshotsEqual(stack.current, snapshot)) {
 		return "unchanged";
 	}
 
-	stack.past.push(cloneEditorHistorySnapshot(stack.current));
+	stack.past.push(stack.current);
 	const maxEntries = options.maxEntries ?? MAX_EDITOR_HISTORY_ENTRIES;
 	if (stack.past.length > maxEntries) {
 		stack.past.shift();
 	}
 
-	stack.current = clonedSnapshot;
+	stack.current = cloneEditorHistorySnapshot(snapshot);
 	stack.future = [];
 	return "recorded";
 }
@@ -138,8 +137,8 @@ export function undoEditorHistoryStack(
 		return null;
 	}
 
-	stack.future.push(cloneEditorHistorySnapshot(current));
-	stack.current = cloneEditorHistorySnapshot(previous);
+	stack.future.push(current);
+	stack.current = previous;
 	return cloneEditorHistorySnapshot(previous);
 }
 
@@ -157,7 +156,7 @@ export function redoEditorHistoryStack(
 		return null;
 	}
 
-	stack.past.push(cloneEditorHistorySnapshot(current));
-	stack.current = cloneEditorHistorySnapshot(next);
+	stack.past.push(current);
+	stack.current = next;
 	return cloneEditorHistorySnapshot(next);
 }

@@ -207,7 +207,9 @@ export async function handleVerifyPassword(request, env, shareCode) {
 
 	// Issue an HMAC session token (never the stored hash).
 	const authToken = await generateAuthToken(shareCode, video.expires_at, env.API_SECRET);
-	const expires = new Date(video.expires_at + "Z");
+	const expires = new Date(
+		/(Z|[+-]\d{2}:?\d{2})$/i.test(video.expires_at) ? video.expires_at : `${video.expires_at}Z`,
+	);
 
 	return new Response(JSON.stringify({ ok: true }), {
 		status: 200,

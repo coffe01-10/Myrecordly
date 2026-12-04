@@ -12,6 +12,8 @@ import {
 	type CloudProvider,
 } from "../../src/types/cloudStorage";
 
+const SESSION_ACCOUNT_PREFIX = "cloud_session_";
+
 export function cloudRuntimePath() {
 	const base = app.getAppPath().replace(/app\.asar$/, "app.asar.unpacked");
 	return path.join(
@@ -30,7 +32,11 @@ export class CloudStorage {
 	private queue: Promise<unknown> = Promise.resolve();
 	private saves: Promise<void> = Promise.resolve();
 	private keyUnavailable = false;
-	private processes = new Map<string, AbortController>();
+	private operations = new Set<{
+		id: string;
+		accountId?: string;
+		controller: AbortController;
+	}>();
 	private authorizing?: CloudProvider;
 	private authorizingStage?: "browser" | "drive";
 	private sessionOnly = false;
@@ -38,16 +44,22 @@ export class CloudStorage {
 	private openingWeb = new Map<CloudProvider, Promise<CloudAccount>>();
 	constructor(private changed: () => void) {}
 	private async initialize() {
-		this.initialized ??= (async () => {
-			await fs.mkdir(this.directory, { recursive: true });
-			try {
-				this.accounts = JSON.parse(
-					await fs.readFile(path.join(this.directory, "accounts.json"), "utf8"),
-				);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-			}
-		})();
+		if (!this.initialized) {
+			const loadPromise = (async () => {
+				await fs.mkdir(this.directory, { recursive: true });
+				try {
+					this.accounts = JSON.parse(
+						await fs.readFile(path.join(this.directory, "accounts.json"), "utf8"),
+					);
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				}
+			})();
+			this.initialized = loadPromise.catch((error) => {
+				this.initialized = undefined;
+				throw error;
+			});
+		}
 		await this.initialized;
 	}
 	private async unlock() {
@@ -102,17 +114,24 @@ export class CloudStorage {
 		this.queue = next.catch(() => undefined);
 		return next;
 	}
-	private command(
-		args: string[],
-		operationId?: string,
-		input?: string,
-		controller = new AbortController(),
-	): Promise<string> {
-		if (operationId) this.processes.set(operationId, controller);
+	private async runOperation<T>(
+		id: string,
+		accountId: string | undefined,
+		run: (signal: AbortSignal) => Promise<T>,
+	): Promise<T> {
+		const operation = { id, accountId, controller: new AbortController() };
+		this.operations.add(operation);
+		try {
+			return await run(operation.controller.signal);
+		} finally {
+			this.operations.delete(operation);
+		}
+	}
+	private command(args: string[], signal?: AbortSignal, input?: string): Promise<string> {
 		return new Promise((resolve, reject) => {
-			const child = spawn(cloudRuntimePath(), [...args, "--config", this.config], {
+			const child = spawn(cloudRuntimePath(), ["--config", this.config, ...args], {
 				windowsHide: true,
-				signal: controller.signal,
+				signal,
 				env: { ...process.env, RCLONE_CONFIG_PASS: this.password },
 				stdio: ["pipe", "pipe", "pipe"],
 			});
@@ -130,8 +149,7 @@ export class CloudStorage {
 				processError = error;
 			});
 			child.on("close", (code) => {
-				if (operationId) this.processes.delete(operationId);
-				if (controller.signal.aborted) reject(new Error("操作已取消"));
+				if (signal?.aborted) reject(new Error("操作已取消"));
 				else if (processError) reject(processError);
 				else if (code === 0) resolve(stdout);
 				else reject(new Error(stderr.trim() || `网盘操作失败 (${code})`));
@@ -139,14 +157,21 @@ export class CloudStorage {
 		});
 	}
 	private async save() {
-		const contents = JSON.stringify(
-			this.accounts.filter((account) => !this.sessionOnly || account.mode === "web"),
-			null,
-			2,
+		const persistedAccounts = this.accounts.filter(
+			(account) => account.mode === "web" || !account.id.startsWith(SESSION_ACCOUNT_PREFIX),
 		);
-		const next = this.saves.then(() =>
-			fs.writeFile(path.join(this.directory, "accounts.json"), contents),
-		);
+		const contents = JSON.stringify(persistedAccounts, null, 2);
+		const targetPath = path.join(this.directory, "accounts.json");
+		const next = this.saves.then(async () => {
+			const tempPath = `${targetPath}.${randomUUID()}.tmp`;
+			try {
+				await fs.writeFile(tempPath, contents);
+				await fs.rename(tempPath, targetPath);
+			} catch (error) {
+				await fs.rm(tempPath, { force: true }).catch(() => undefined);
+				throw error;
+			}
+		});
 		this.saves = next.catch(() => undefined);
 		await next;
 		this.changed();
@@ -215,39 +240,44 @@ export class CloudStorage {
 		this.loginCanceled = false;
 		this.changed();
 		return this.ordered(async () => {
-			const account: CloudAccount = {
-				id: `cloud_${randomUUID().replace(/-/g, "")}`,
-				provider,
-				name: provider === "onedrive" ? "OneDrive" : "Dropbox",
-				mode: "oauth",
-				connectedAt: new Date().toISOString(),
-			};
-			let configuring = false;
+			let account: CloudAccount | undefined;
 			try {
 				await this.unlock();
 				if (this.loginCanceled) throw new Error("操作已取消");
-				configuring = true;
-				await configureRemote(
-					(args) => {
-						if (this.loginCanceled) throw new Error("操作已取消");
-						return this.command(args, "login");
-					},
-					account.id,
+				const prefix = this.sessionOnly ? SESSION_ACCOUNT_PREFIX : "cloud_";
+				const accountId = `${prefix}${randomUUID().replace(/-/g, "")}`;
+				account = {
+					id: accountId,
 					provider,
-					() => {
-						if (this.authorizingStage === "browser") {
-							this.authorizingStage = "drive";
-							this.changed();
-						}
-					},
+					name: provider === "onedrive" ? "OneDrive" : "Dropbox",
+					mode: "oauth",
+					connectedAt: new Date().toISOString(),
+				};
+				await this.runOperation("login", undefined, (signal) =>
+					configureRemote(
+						(args) => {
+							signal.throwIfAborted();
+							return this.command(args, signal);
+						},
+						accountId,
+						provider,
+						() => {
+							if (this.authorizingStage === "browser") {
+								this.authorizingStage = "drive";
+								this.changed();
+							}
+						},
+					),
 				);
 				if (this.loginCanceled) throw new Error("操作已取消");
 				this.accounts.push(account);
 				await this.save();
 				return account;
 			} catch (error) {
-				if (configuring)
+				if (account) {
+					this.accounts = this.accounts.filter((entry) => entry !== account);
 					await this.command(["config", "delete", account.id]).catch(() => undefined);
+				}
 				throw error;
 			} finally {
 				this.authorizing = undefined;
@@ -297,14 +327,23 @@ export class CloudStorage {
 		const root = account.provider === "dropbox" ? "/" : "";
 		return `${account.id}:${root}${path.posix.normalize(`/${relative}`).slice(1)}`;
 	}
-	async list(id: string, directory: string): Promise<CloudEntry[]> {
-		return this.ordered(async () => {
+	private async prepareAccountOperation(id: string, signal: AbortSignal): Promise<CloudAccount> {
+		const account = await this.ordered(async () => {
+			signal.throwIfAborted();
 			const account = await this.getAccount(id);
 			await this.unlock();
+			return account;
+		});
+		signal.throwIfAborted();
+		return account;
+	}
+	async list(id: string, directory: string): Promise<CloudEntry[]> {
+		return this.runOperation(randomUUID(), id, async (signal) => {
+			const account = await this.prepareAccountOperation(id, signal);
 			return JSON.parse(
 				await this.command(
 					["lsjson", this.remote(account, directory), "--max-depth", "1"],
-					id,
+					signal,
 				),
 			);
 		});
@@ -314,35 +353,29 @@ export class CloudStorage {
 		remotePath: string,
 		localPath: string,
 		upload: boolean,
-		operationId = id,
+		operationId: string = randomUUID(),
 	) {
-		// Register before queueing so Cancel also stops a transfer waiting for another command.
-		const controller = new AbortController();
-		this.processes.set(operationId, controller);
-		try {
-			return await this.ordered(async () => {
-				controller.signal.throwIfAborted();
-				const account = await this.getAccount(id);
-				await this.unlock();
-				const remote = this.remote(account, remotePath);
-				await this.command(
-					["copyto", ...(upload ? [localPath, remote] : [remote, localPath])],
-					operationId,
-					undefined,
-					controller,
-				);
-			});
-		} finally {
-			this.processes.delete(operationId);
-		}
+		// 大文件传输脱离配置写队列，避免上传/下载 2GB 视频期间冻结所有账号的目录浏览
+		return this.runOperation(operationId, id, async (signal) => {
+			const account = await this.prepareAccountOperation(id, signal);
+			const remote = this.remote(account, remotePath);
+			await this.command(
+				["copyto", "--", ...(upload ? [localPath, remote] : [remote, localPath])],
+				signal,
+			);
+		});
 	}
 	cancel(id = "login") {
 		if (id === "login") this.loginCanceled = true;
-		this.processes.get(id)?.abort();
+		for (const operation of this.operations) {
+			if (operation.id === id || operation.accountId === id) {
+				operation.controller.abort(new Error("操作已取消"));
+			}
+		}
 	}
 	async close() {
 		this.loginCanceled = true;
-		for (const controller of this.processes.values()) controller.abort();
+		for (const { controller } of this.operations) controller.abort(new Error("操作已取消"));
 		await this.queue;
 		await this.saves;
 		if (this.sessionOnly) await fs.rm(this.config, { force: true });

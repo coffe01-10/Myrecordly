@@ -30,6 +30,15 @@ int64_t queryPerformanceCounterHns() {
         static_cast<long double>(frequency.QuadPart));
 }
 
+std::wstring utf8PathToWide(const std::string& utf8Path) {
+    if (utf8Path.empty()) return L"";
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, nullptr, 0);
+    if (needed <= 1) return L"";
+    std::wstring wide(static_cast<size_t>(needed - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, wide.data(), needed);
+    return wide;
+}
+
 bool isFloatFormat(const WAVEFORMATEX* format) {
     if (!format) return false;
     if (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
@@ -228,9 +237,13 @@ bool WasapiCapture::initializeCommon() {
 bool WasapiCapture::start() {
     if (capturing_) return true;
 
-    outputFile_ = CreateFileA(
-        outputPath_.c_str(), GENERIC_WRITE, 0, nullptr,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // 使用 CreateFileW 正确支持中文及任意 Unicode Windows 用户名临时路径
+    const std::wstring wideOutputPath = utf8PathToWide(outputPath_);
+    outputFile_ = wideOutputPath.empty()
+        ? INVALID_HANDLE_VALUE
+        : CreateFileW(
+              wideOutputPath.c_str(), GENERIC_WRITE, 0, nullptr,
+              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 
     if (outputFile_ == INVALID_HANDLE_VALUE) {
         std::cerr << "ERROR: Cannot create audio output file" << std::endl;
@@ -289,16 +302,19 @@ bool WasapiCapture::resume() {
 }
 
 void WasapiCapture::stop() {
-    if (!capturing_) return;
     capturing_ = false;
-    if (thread_.joinable()) thread_.join();
-    if (audioClient_) audioClient_->Stop();
+    // A failed PCM write can stop the capture loop before the owner reaches stop().
+    if (thread_.joinable()) {
+        thread_.join();
+        if (audioClient_) audioClient_->Stop();
+    }
 
     if (outputFile_ != INVALID_HANDLE_VALUE) {
         SetFilePointer(outputFile_, 0, nullptr, FILE_BEGIN);
         const uint64_t dataBytes = totalDataBytes_.load();
+        // RIFF chunkSize = 36 + dataSize，必须限制上限为 0xFFFFFFFF - 36 防止 32 位无符号回绕损坏 WAV 头
         const DWORD wavDataBytes =
-            static_cast<DWORD>(std::min<uint64_t>(dataBytes, 0xFFFFFFFFu));
+            static_cast<DWORD>(std::min<uint64_t>(dataBytes, 0xFFFFFFFFu - 36u));
         writeWavHeader(outputFile_, wavDataBytes);
         CloseHandle(outputFile_);
         outputFile_ = INVALID_HANDLE_VALUE;
@@ -343,7 +359,7 @@ bool WasapiCapture::writeWavHeader(HANDLE file, DWORD dataSize) {
 }
 
 void WasapiCapture::writePcmFrames(const int16_t* samples, UINT32 frameCount, WORD channels) {
-    if (!samples || frameCount == 0 || channels == 0 || outputFile_ == INVALID_HANDLE_VALUE) {
+    if (!capturing_ || !samples || frameCount == 0 || channels == 0 || outputFile_ == INVALID_HANDLE_VALUE) {
         return;
     }
 
@@ -370,14 +386,22 @@ void WasapiCapture::writePcmFrames(const int16_t* samples, UINT32 frameCount, WO
         fadeInFramesRemaining_ = remainingFadeFrames - framesToFade;
 
         DWORD written = 0;
-        WriteFile(outputFile_, faded.data(), bytesToWrite, &written, nullptr);
+        if (!WriteFile(outputFile_, faded.data(), bytesToWrite, &written, nullptr)) {
+            std::cerr << "ERROR: Failed to write audio PCM data (disk full or I/O error)" << std::endl;
+            capturing_ = false;
+            return;
+        }
         totalDataBytes_.fetch_add(written);
         framesWritten_.fetch_add(written / (channels * sizeof(int16_t)));
         return;
     }
 
     DWORD written = 0;
-    WriteFile(outputFile_, samples, bytesToWrite, &written, nullptr);
+    if (!WriteFile(outputFile_, samples, bytesToWrite, &written, nullptr)) {
+        std::cerr << "ERROR: Failed to write audio PCM data (disk full or I/O error)" << std::endl;
+        capturing_ = false;
+        return;
+    }
     totalDataBytes_.fetch_add(written);
     framesWritten_.fetch_add(written / (channels * sizeof(int16_t)));
 }
@@ -390,7 +414,7 @@ void WasapiCapture::writeSilenceFrames(uint64_t frameCount, WORD channels) {
     gapFillCount_.fetch_add(1);
     insertedSilenceFrames_.fetch_add(frameCount);
     std::vector<int16_t> silence(static_cast<size_t>(kSilenceWriteChunkFrames * channels), 0);
-    while (frameCount > 0) {
+    while (frameCount > 0 && capturing_) {
         const uint64_t chunkFrames = (std::min)(frameCount, kSilenceWriteChunkFrames);
         writePcmFrames(silence.data(), static_cast<UINT32>(chunkFrames), channels);
         frameCount -= chunkFrames;

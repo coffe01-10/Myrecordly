@@ -1,6 +1,27 @@
 import { describe, expect, it } from "vitest";
-import { flattenCaptionWords } from "./captionLayout";
-import type { CaptionCue } from "./types";
+import {
+	buildActiveCaptionLayout,
+	flattenCaptionWords,
+	getCaptionPreviewTimeMs,
+} from "./captionLayout";
+import { type CaptionCue, DEFAULT_AUTO_CAPTION_SETTINGS } from "./types";
+
+it("keeps the real caption position when pausing during its first animation frame", () => {
+	const cues: CaptionCue[] = [{ id: "cue", startMs: 1010, endMs: 2500, text: "hello" }];
+	const settings = { ...DEFAULT_AUTO_CAPTION_SETTINGS, enabled: true };
+	const pausedTime = getCaptionPreviewTimeMs(cues, settings, 1020, false);
+	expect(pausedTime).toBe(1020);
+	expect(getCaptionPreviewTimeMs(cues, settings, 1020, true)).toBeGreaterThanOrEqual(1010);
+	expect(
+		buildActiveCaptionLayout({
+			cues,
+			settings,
+			timeMs: pausedTime,
+			maxWidthPx: 200,
+			measureText: (text) => text.length * 10,
+		})?.cue.id,
+	).toBe("cue");
+});
 
 describe("flattenCaptionWords", () => {
 	it("forces a break at every cue boundary so each phrase shows on its own", () => {

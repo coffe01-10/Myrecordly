@@ -4,6 +4,7 @@ import { toast } from "@/components/ui/toast";
 import type { useI18n } from "@/contexts/I18nContext";
 import type { useShortcuts } from "@/contexts/ShortcutsContext";
 import { useVideoEditorAudio } from "../audio/useVideoEditorAudio";
+import type { TransportStore } from "../state/transportStore";
 import type { useAppearanceState } from "../state/useAppearanceState";
 import type { useTimelineState } from "../state/useTimelineState";
 import type { TimelineEditorHandle } from "../timeline/TimelineEditor";
@@ -26,6 +27,7 @@ type Input = {
 	shortcuts: ReturnType<typeof useShortcuts>["shortcuts"];
 	isMac: boolean;
 	appPlatform: string;
+	transportStore?: TransportStore | null;
 	timeline: ReturnType<typeof useTimelineState>;
 	appearance: ReturnType<typeof useAppearanceState>;
 	videoPath: string | null;
@@ -105,6 +107,7 @@ export function useTimelineEditingController(input: Input) {
 		isPlaying: input.isPlaying,
 		previewVolume: input.previewVolume,
 		sourceAudioFallbackRefreshKey: timeline.sourceAudioFallbackRefreshKey,
+		transportStore: input.transportStore,
 		summarizeErrorMessage,
 		onSourceFallbackLoadError: handleSourceFallbackLoadError,
 	});
@@ -114,6 +117,7 @@ export function useTimelineEditingController(input: Input) {
 		playSourceAudioPreview: audio.playSourceAudioPreview,
 		timelinePlayheadTime: projection.timelinePlayheadTime,
 		timelineDuration: projection.timelineDuration,
+		transportStore: input.transportStore,
 	});
 	const captionCommands = useCaptionCommands({
 		clipRegions: timeline.clipRegions,

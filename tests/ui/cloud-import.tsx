@@ -66,7 +66,7 @@ Object.assign(window.electronAPI, {
 		changed.add(callback);
 		return () => changed.delete(callback);
 	},
-	onCloudStorageChanged: () => () => {},
+	onCloudStorageChanged: () => () => undefined,
 	cloudStorageRequest: async (action: string, input: Record<string, string> = {}) => {
 		if (action === "state")
 			return {
@@ -105,7 +105,7 @@ Object.assign(window.electronAPI, {
 			authorizing: false,
 		},
 	}),
-	onGoogleAuthChanged: () => () => {},
+	onGoogleAuthChanged: () => () => undefined,
 	driveRequest: async (action: string, input: Record<string, string> = {}) => {
 		if (action === "trash") {
 			files.splice(files.indexOf(input.fileId), 1);
@@ -151,7 +151,7 @@ Object.assign(window.electronAPI, {
 		canceled.add(id);
 		return { success: true };
 	},
-	onDriveProgress: () => () => {},
+	onDriveProgress: () => () => undefined,
 	importRecording: async (_current: string, file: string) => {
 		document.documentElement.dataset.importedPath = file;
 		const url = `${location.origin}/tests/ui/fixtures/cloud-import-composed.mp4`;

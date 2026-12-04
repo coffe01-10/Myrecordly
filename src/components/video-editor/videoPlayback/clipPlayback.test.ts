@@ -32,6 +32,7 @@ describe("clip timeline playback", () => {
 			{ id: "left", startMs: 0, endMs: 1000, sourceStartMs: 0, speed: 3 },
 			{ id: "right", startMs: 2000, endMs: 4000, sourceStartMs: 6000, speed: 3 },
 		],
+		onClipChange?: Parameters<typeof createClipPlayback>[0]["onClipChange"],
 	) {
 		const video = {
 			duration: 12,
@@ -52,9 +53,27 @@ describe("clip timeline playback", () => {
 			onPlaying,
 			onError,
 			onSourceSeek,
+			onClipChange,
 		});
 		return { video, playback, onTime, onPlaying, onError, onSourceSeek };
 	}
+	it("applies the incoming clip's audio before playing across a cut", async () => {
+		const playedVolumes: number[] = [];
+		const { video, playback } = setup(
+			[
+				{ id: "audible", startMs: 0, endMs: 1000, sourceStartMs: 0, speed: 1 },
+				{ id: "muted", startMs: 1000, endMs: 2000, sourceStartMs: 2000, speed: 1, muted: true },
+			],
+			(clip) => { video.volume = clip?.muted ? 0 : 0.6; },
+		);
+		vi.mocked(video.play).mockImplementation(async () => {
+			playedVolumes.push(video.volume);
+		});
+		await playback.play();
+		video.currentTime = 1;
+		advance(1000);
+		expect(playedVolumes).toEqual([0.6, 0]);
+	});
 	it("crosses a source cut at the same 2.8s timeline timestamp without playing the removed footage", async () => {
 		const { video, playback, onTime, onSourceSeek } = setup([
 			{ id: "a", startMs: 0, endMs: 2800, sourceStartMs: 0, speed: 1 },

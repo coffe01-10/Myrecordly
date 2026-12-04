@@ -1,3 +1,5 @@
+import { getLocalMediaServerPath } from "./localMediaUrl";
+
 export interface BuiltInWallpaper {
 	id: string;
 	label: string;
@@ -88,8 +90,8 @@ export function isVideoWallpaperSource(value: string): boolean {
 		return false;
 	}
 
-	const normalizedValue = value.split("?")[0]?.toLowerCase() ?? value.toLowerCase();
-	return VIDEO_FILE_PATTERN.test(normalizedValue);
+	const filePath = getLocalMediaServerPath(value) ?? value.split("?", 1)[0];
+	return VIDEO_FILE_PATTERN.test(filePath);
 }
 
 function toWallpaperId(fileName: string) {

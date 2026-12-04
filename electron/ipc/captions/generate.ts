@@ -68,9 +68,27 @@ export async function isExecutableFile(filePath: string) {
 	}
 }
 
+const ALLOWED_WHISPER_BASENAME = /^(whisper(-cli|-cpp)?|main)(\.exe)?$/i;
+
+function isSafePreferredWhisperPath(candidatePath: string): boolean {
+	const normalized = path.resolve(candidatePath);
+	const bundled = getBundledWhisperExecutableCandidates().map((item) => path.resolve(item));
+	if (bundled.includes(normalized)) {
+		return true;
+	}
+	const baseName = path.basename(normalized);
+	return ALLOWED_WHISPER_BASENAME.test(baseName);
+}
+
 export async function resolveWhisperExecutablePath(preferredPath?: string | null) {
+	const sanitizedPreferredPath = preferredPath?.trim() || null;
+	if (sanitizedPreferredPath && !isSafePreferredWhisperPath(sanitizedPreferredPath)) {
+		throw new Error(
+			"Rejected untrusted Whisper executable path. Select a valid whisper-cli binary.",
+		);
+	}
 	const candidatePaths = [
-		preferredPath?.trim() || null,
+		sanitizedPreferredPath,
 		...getBundledWhisperExecutableCandidates(),
 		process.env["WHISPER_CPP_PATH"]?.trim() || null,
 		process.platform === "darwin" ? "/opt/homebrew/bin/whisper-cli" : null,
@@ -174,6 +192,8 @@ export async function extractCaptionAudioSource(options: {
 				options.ffmpegPath,
 				[
 					"-y",
+					"-protocol_whitelist",
+					"file",
 					"-i",
 					candidate.path,
 					"-map",

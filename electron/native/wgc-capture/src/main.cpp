@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 
 static std::atomic<bool> g_stopRequested{false};
@@ -226,7 +227,15 @@ static void writeCompanionAudioTimingMetadata(
         startDelayMs = 0;
     }
 
-    std::ofstream metadataFile(audioPath + ".json", std::ios::trunc);
+    // 使用宽字符路径打开 .json 侧车文件，确保非 ASCII Windows 用户名正常落盘
+    const std::string metadataPathUtf8 = audioPath + ".json";
+    int wideLen = MultiByteToWideChar(CP_UTF8, 0, metadataPathUtf8.c_str(), -1, nullptr, 0);
+    std::wstring metadataPathW;
+    if (wideLen > 1) {
+        metadataPathW.resize(static_cast<size_t>(wideLen - 1));
+        MultiByteToWideChar(CP_UTF8, 0, metadataPathUtf8.c_str(), -1, metadataPathW.data(), wideLen);
+    }
+    std::ofstream metadataFile(std::filesystem::path(metadataPathW), std::ios::trunc);
     if (!metadataFile) {
         std::cerr << "WARNING: Failed to write audio timing metadata for " << audioPath << std::endl;
         return;
@@ -355,11 +364,13 @@ int main(int argc, char* argv[]) {
     std::atomic<bool> captureSetupComplete{false};
     session.setFrameCallback([&](ID3D11Texture2D* texture, int64_t timestampHns) {
         g_lastFrameTimestampHns = timestampHns;
-        int64_t expectedFirstVideoTimestampHns = -1;
-        firstVideoTimestampHns.compare_exchange_strong(expectedFirstVideoTimestampHns, timestampHns);
         if (g_stopRequested) return;
 
         if (g_pauseRequested) return;
+
+        // 仅在真正开始写入有效帧（倒计时暂停结束后）才记录首帧时间戳，避免音频 startDelayMs 偏移
+        int64_t expectedFirstVideoTimestampHns = -1;
+        firstVideoTimestampHns.compare_exchange_strong(expectedFirstVideoTimestampHns, timestampHns);
 
         const int64_t adjustedTimestampHns = adjustedVideoTimestampHns(timestampHns);
 

@@ -355,7 +355,7 @@ export async function handleRequest(request, env) {
 	const thumbMatch = path.match(/^\/thumb\/([a-z0-9]+)$/);
 	if (thumbMatch && request.method === "GET") {
 		const video = await env.DB.prepare(
-			"SELECT password_hash, expires_at FROM videos WHERE share_code = ? AND datetime(expires_at) > datetime('now')",
+			"SELECT password_hash, expires_at FROM videos WHERE share_code = ? AND upload_completed = 1 AND datetime(expires_at) > datetime('now')",
 		)
 			.bind(thumbMatch[1])
 			.first();

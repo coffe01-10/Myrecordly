@@ -176,17 +176,18 @@ export function EditorShell(props: Props) {
 		if (project.projectBrowserOpen) smartCut.close();
 	}, [project.projectBrowserOpen, smartCut.close]);
 	const dashboardSettingsContent = useMemo(
-		() => (
-			<SettingsPanel
-				{...settingsPanelProps}
-				onShowOnboarding={showOnboarding}
-				activeEffectSection="settings"
-				selectedAnnotationId={null}
-				selectedClipId={null}
-				advanced
-			/>
-		),
-		[settingsPanelProps, showOnboarding],
+		() =>
+			project.projectBrowserOpen ? (
+				<SettingsPanel
+					{...settingsPanelProps}
+					onShowOnboarding={showOnboarding}
+					activeEffectSection="settings"
+					selectedAnnotationId={null}
+					selectedClipId={null}
+					advanced
+				/>
+			) : null,
+		[project.projectBrowserOpen, settingsPanelProps, showOnboarding],
 	);
 	const onboarding = (
 		<OnboardingController

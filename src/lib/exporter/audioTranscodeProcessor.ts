@@ -90,8 +90,13 @@ export class AudioTranscodeProcessor extends OfflineAudioProcessor {
 
 		const waitForCapacity = () =>
 			new Promise<void>((resolve) => {
+				if (this.cancelled) {
+					resolve();
+					return;
+				}
 				capacityWaiters.add(resolve);
 			});
+		const unsubscribeCancel = this.onCancel(notifyCapacityAvailable);
 
 		const failIfNeeded = () => {
 			if (decodeError) throw decodeError;
@@ -113,8 +118,11 @@ export class AudioTranscodeProcessor extends OfflineAudioProcessor {
 					break;
 				}
 
-				encoder.encode(frame);
-				frame.close();
+				try {
+					encoder.encode(frame);
+				} finally {
+					frame.close();
+				}
 				notifyCapacityAvailable();
 			}
 		};
@@ -243,6 +251,7 @@ export class AudioTranscodeProcessor extends OfflineAudioProcessor {
 			await pendingMuxing;
 			failIfNeeded();
 		} finally {
+			unsubscribeCancel();
 			notifyCapacityAvailable();
 			if (reader) {
 				try {

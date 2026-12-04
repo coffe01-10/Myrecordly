@@ -31,6 +31,7 @@ export {
 
 interface StreamingVideoDecoderLoadOptions {
 	useFallbackMediaSource?: boolean;
+	wasmUrl?: string;
 }
 
 /** Decoder retains ownership of the VideoFrame and closes it after use. */
@@ -97,8 +98,12 @@ export class StreamingVideoDecoder {
 
 		const resourceUrl = await resolveMediaResourceUrl(videoUrl);
 
-		// Relative URL so it resolves correctly in both dev (http) and packaged (file://) builds
-		const wasmUrl = new URL("./wasm/web-demuxer.wasm", window.location.href).href;
+		// 兼容主线程与 Web Worker：优先使用主线程注入的绝对 wasmUrl，否则回退至全局 location.href
+		const baseHref =
+			typeof window !== "undefined" && window.location?.href
+				? window.location.href
+				: globalThis.location?.href || "http://localhost/";
+		const wasmUrl = options.wasmUrl || new URL("./wasm/web-demuxer.wasm", baseHref).href;
 		const loadMediaInfo = async (source: string | File) => {
 			this.demuxer = new WebDemuxer({ wasmFilePath: wasmUrl });
 			await this.demuxer.load(source);

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useScopedT } from "@/contexts/I18nContext";
 import type { CaptionRetimeSpan } from "./captionOps";
+import { useTransportStore } from "./state/transportStore";
 import type { CaptionCue } from "./types";
 
 interface CaptionListPanelProps {
@@ -65,6 +66,7 @@ function CaptionEditor({
 	onDelete,
 }: CaptionEditorProps) {
 	const t = useScopedT("settings");
+	const transportStore = useTransportStore();
 	const [draftText, setDraftText] = useState(cue.text);
 	const [startValue, setStartValue] = useState(formatTimecode(cue.startMs));
 	const [endValue, setEndValue] = useState(formatTimecode(cue.endMs));
@@ -176,9 +178,12 @@ function CaptionEditor({
 				<Button
 					variant="ghost"
 					type="button"
-					onClick={() =>
-						onSplit(cue.id, clampNumber(currentTimeMs, cue.startMs, cue.endMs))
-					}
+					onClick={() => {
+						const liveTimeMs = transportStore
+							? transportStore.getSourceTimeMs()
+							: currentTimeMs;
+						onSplit(cue.id, clampNumber(liveTimeMs, cue.startMs, cue.endMs));
+					}}
 					className="flex h-9 items-center justify-center gap-1.5 text-xs"
 				>
 					<Scissors className="h-4 w-4" />

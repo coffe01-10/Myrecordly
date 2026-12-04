@@ -30,9 +30,11 @@ export function useSmartCut(
 	const [actions, setActions] = useState<Record<string, SmartCutAction>>({});
 	const [previewId, setPreviewId] = useState<string | null>(null);
 	const previewEnd = useRef<number | null>(null);
+	const previewArmed = useRef(false);
 	const pendingSeek = useRef<number | null>(null);
 	const request = useRef<string | null>(null);
 	const playbackRef = ui.videoPlaybackRef;
+	const transportStore = ui.transportStore;
 	const cancel = useCallback(() => {
 		const id = request.current;
 		request.current = null;
@@ -42,6 +44,7 @@ export function useSmartCut(
 	const stopPreview = useCallback(() => {
 		if (previewEnd.current !== null) playbackRef.current?.pause();
 		previewEnd.current = null;
+		previewArmed.current = false;
 		setPreviewId(null);
 	}, [playbackRef]);
 	const close = useCallback(() => {
@@ -66,10 +69,24 @@ export function useSmartCut(
 			if (previewEnd.current !== null) playbackRef.current?.pause();
 		};
 	}, [sourcePath, cancel, stopPreview, playbackRef]);
+	// 直接订阅 TransportStore 检测试听终点，既支持播放期 0 React 重渲染，又避免 seek 未落定前旧时间误停
 	useEffect(() => {
-		if (previewEnd.current !== null && ui.currentTime * 1000 >= previewEnd.current)
-			stopPreview();
-	}, [ui.currentTime, stopPreview]);
+		const checkTime = (timeSec: number) => {
+			const endMs = previewEnd.current;
+			if (endMs === null) return;
+			const timeMs = timeSec * 1000;
+			if (!previewArmed.current) {
+				if (timeMs < endMs - 50) {
+					previewArmed.current = true;
+				}
+				return;
+			}
+			if (timeMs >= endMs) {
+				stopPreview();
+			}
+		};
+		return transportStore.subscribe((snapshot) => checkTime(snapshot.timelineTime));
+	}, [transportStore, stopPreview]);
 	useEffect(() => {
 		void timeline.clipRegions;
 		stopPreview();
@@ -137,6 +154,7 @@ export function useSmartCut(
 			item.endMs + 500,
 			Math.max(0, ...timeline.clipRegions.map((clip) => clip.endMs)),
 		);
+		previewArmed.current = false;
 		setPreviewId(item.id);
 		startPlayback();
 	};
@@ -178,7 +196,7 @@ export function useSmartCut(
 		timeline.setClipRegions(next.after);
 		// Captions are source-timed and project automatically through the new clips.
 		pendingSeek.current =
-			mapClipSequenceTime(ui.currentTime * 1000, next.before, next.after) / 1000;
+			mapClipSequenceTime(transportStore.getTime() * 1000, next.before, next.after) / 1000;
 		setAnalysis(null);
 		setOpen(false);
 		toast.success(

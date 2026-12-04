@@ -11,6 +11,7 @@ import {
 import { createScrubScheduler } from "./scrubScheduler";
 import { useScopedT } from "@/contexts/I18nContext";
 import { cn } from "@/lib/utils";
+import { useTransportStore } from "../../../state/transportStore";
 import { formatPlayheadTime } from "../../core/time";
 
 import {
@@ -47,6 +48,7 @@ export default function PlaybackCursor({
 	isLoading = false,
 }: PlaybackCursorProps) {
 	const { sidebarWidth, direction, range, valueToPixels, pixelsToValue } = useTimelineContext();
+	const transportStore = useTransportStore();
 	const t = useScopedT("timeline");
 	const sideProperty = direction === "rtl" ? "right" : "left";
 	const [isDragging, setIsDragging] = useState(false);
@@ -74,8 +76,18 @@ export default function PlaybackCursor({
 	};
 	// Media callbacks must not pull the cursor back to an older decoded frame mid-drag.
 	useLayoutEffect(() => {
-		paint(dragRef.current?.time ?? currentTimeMs);
+		const liveTimeMs = transportStore ? transportStore.getTimeMs() : currentTimeMs;
+		paint(dragRef.current?.time ?? liveTimeMs);
 	});
+	// 播放期直接订阅 TransportStore 驱动 DOM transform / label，实现 60–120fps 零 React 重渲染播放头
+	useEffect(() => {
+		if (!transportStore) return;
+		return transportStore.subscribe((snapshot) => {
+			if (!dragRef.current) {
+				latestRef.current.paint(Math.round(snapshot.timelineTime * 1000));
+			}
+		});
+	}, [transportStore]);
 	function timeAt(x: number, rect: DOMRect, snapToKeyframes: boolean) {
 		const position =
 			direction === "rtl" ? rect.right - sidebarWidth - x : x - rect.left - sidebarWidth;
@@ -141,7 +153,10 @@ export default function PlaybackCursor({
 		const move = (event: MouseEvent) => scheduler.update(timeFromPointer(event.clientX));
 		const up = (event: MouseEvent) => finish(timeFromPointer(event.clientX));
 		const blur = () => finish(dragRef.current!.time);
-		dragRef.current = { time: currentTimeMs, dispose };
+		dragRef.current = {
+			time: transportStore ? transportStore.getTimeMs() : currentTimeMs,
+			dispose,
+		};
 		window.addEventListener("mousemove", move);
 		window.addEventListener("mouseup", up);
 		window.addEventListener("blur", blur);

@@ -40,5 +40,4 @@ export {
 	MP4_FRAME_RATES,
 	VALID_GIF_FRAME_RATES,
 } from "./types";
-export { VideoFileDecoder } from "./videoDecoder";
 export { VideoExporter } from "./videoExporter";

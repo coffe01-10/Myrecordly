@@ -915,6 +915,27 @@ export function registerExportHandlers() {
 		},
 	);
 
+const ALLOWED_DIRECT_EXPORT_EXTENSIONS = new Set([".mp4", ".gif", ".webm", ".mov"]);
+
+function assertSafeDirectExportOutputPath(outputPath: string): string {
+	const resolvedPath = path.resolve(outputPath);
+	const lower = resolvedPath.toLowerCase();
+	const isAllowedExtension =
+		lower.endsWith(".report.json") ||
+		ALLOWED_DIRECT_EXPORT_EXTENSIONS.has(path.extname(lower));
+	if (!isAllowedExtension) {
+		throw new Error(`Unsupported export output extension: ${path.basename(resolvedPath)}`);
+	}
+	const normalizedUserData = path.resolve(app.getPath("userData")).toLowerCase();
+	if (
+		lower === normalizedUserData ||
+		lower.startsWith(`${normalizedUserData}${path.sep.toLowerCase()}`)
+	) {
+		throw new Error("Refusing to write exported media into application userData directory");
+	}
+	return resolvedPath;
+}
+
 	ipcMain.handle(
 		"write-exported-video-to-path",
 		async (
@@ -935,7 +956,7 @@ export function registerExportHandlers() {
 					};
 				}
 
-				const resolvedPath = path.resolve(outputPath);
+				const resolvedPath = assertSafeDirectExportOutputPath(outputPath);
 				await fs.mkdir(path.dirname(resolvedPath), { recursive: true });
 				await fs.writeFile(resolvedPath, Buffer.from(videoData));
 				const captionSidecarResult = await writeCaptionSidecarsBestEffort(
@@ -1001,7 +1022,7 @@ export function registerExportHandlers() {
 			try {
 				const sidecarPayload = parseCaptionSidecarPayload(payload.captionSidecar);
 				if (payload.outputPath) {
-					const resolvedPath = path.resolve(payload.outputPath);
+					const resolvedPath = assertSafeDirectExportOutputPath(payload.outputPath);
 					await moveExportedTempFile(tempPath, resolvedPath);
 					releaseOwnedExportPath(tempPath);
 					const captionSidecarResult = await writeCaptionSidecarsBestEffort(

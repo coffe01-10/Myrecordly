@@ -834,6 +834,7 @@ interface Window {
 			projectName: string,
 			thumbnailDataUrl?: string | null,
 			mode?: "rename" | "copy",
+			expectedProjectPath?: string | null,
 		) => Promise<{
 			success: boolean;
 			path?: string;

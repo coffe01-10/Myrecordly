@@ -622,11 +622,18 @@ export function useExportRunner(input: ExportRunnerInput) {
 						await videoPlaybackRef.current?.play().catch(() => undefined);
 					}
 				} else if (!exportWasCancelled()) {
+					const activeExporter = exporterRef.current as
+						| { didRunInWorker?: () => boolean }
+						| null;
+					const ranInIsolatedWorker = Boolean(activeExporter?.didRunInWorker?.());
 					setIsExporting(false);
 					exporterRef.current = null;
 					if (options?.destination !== "share")
 						setShowExportDropdown(keepExportDialogOpen);
-					remountPreview();
+					// 离屏 Worker 拥有独立 WebGL 上下文，导出完毕无需重建编辑器主预览画布
+					if (!ranInIsolatedWorker) {
+						remountPreview();
+					}
 				}
 			}
 		},

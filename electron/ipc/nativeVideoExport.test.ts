@@ -283,6 +283,19 @@ describe("native static layout command builders", () => {
 		const pixels = roundedMask.subarray(header.length);
 		expect(pixels[0]).toBeLessThan(255);
 		expect(pixels[4 * 8 + 4]).toBe(255);
+
+		// 性能与对称性回归验证：4K 遮罩仅计算单角并四向镜像，确保不再冻结 Electron 主进程
+		const startedAt = performance.now();
+		const mask4k = createNativeSquircleMaskPgmBuffer(3840, 2160, 48);
+		const elapsedMs = performance.now() - startedAt;
+		const header4k = Buffer.from("P5\n3840 2160\n255\n", "ascii");
+		const pixels4k = mask4k.subarray(header4k.length);
+		expect(pixels4k.length).toBe(3840 * 2160);
+		expect(pixels4k[0]).toBe(pixels4k[3839]);
+		expect(pixels4k[0]).toBe(pixels4k[2159 * 3840]);
+		expect(pixels4k[0]).toBe(pixels4k[2159 * 3840 + 3839]);
+		expect(pixels4k[1080 * 3840 + 1920]).toBe(255);
+		expect(elapsedMs).toBeLessThan(250);
 	});
 
 	it("splits long exports into bounded chunks", () => {

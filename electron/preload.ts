@@ -870,6 +870,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		projectName: string,
 		thumbnailDataUrl?: string | null,
 		mode?: "rename" | "copy",
+		expectedProjectPath?: string | null,
 	) => {
 		return ipcRenderer.invoke(
 			"save-project-file-named",
@@ -877,6 +878,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 			projectName,
 			thumbnailDataUrl,
 			mode,
+			expectedProjectPath,
 		);
 	},
 	loadProjectFile: () => {

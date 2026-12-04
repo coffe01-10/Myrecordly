@@ -268,6 +268,15 @@ it("discards inverted saved source bounds while preserving the in-point", () => 
 	expect(editor.clipRegions[0].sourceMaxMs).toBeUndefined();
 });
 
+it("rejects NaN, zero, and future project schema versions in validateProjectData", async () => {
+	const { PROJECT_VERSION, validateProjectData } = await import("./projectPersistence");
+	const base = { videoPath: "/tmp/video.mp4", editor: {} };
+	expect(validateProjectData({ ...base, version: PROJECT_VERSION })).toBe(true);
+	expect(validateProjectData({ ...base, version: Number.NaN })).toBe(false);
+	expect(validateProjectData({ ...base, version: 0 })).toBe(false);
+	expect(validateProjectData({ ...base, version: PROJECT_VERSION + 1 })).toBe(false);
+});
+
 it("ignores legacy export preferences when opening and resaving a project", async () => {
 	const { createProjectData } = await import("./projectPersistence");
 	const legacyEditor = {

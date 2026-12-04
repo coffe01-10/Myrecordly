@@ -293,7 +293,13 @@ export async function resolveVideoUrl(sourcePath: string): Promise<string> {
 export function validateProjectData(candidate: unknown): candidate is EditorProjectData {
 	if (!candidate || typeof candidate !== "object") return false;
 	const project = candidate as Partial<EditorProjectData>;
-	if (typeof project.version !== "number") return false;
+	if (
+		typeof project.version !== "number" ||
+		!Number.isInteger(project.version) ||
+		project.version < 1 ||
+		project.version > PROJECT_VERSION
+	)
+		return false;
 	if (project.projectId !== undefined && typeof project.projectId !== "string") return false;
 	if (typeof project.videoPath !== "string" || !project.videoPath) return false;
 	if (!project.editor || typeof project.editor !== "object") return false;

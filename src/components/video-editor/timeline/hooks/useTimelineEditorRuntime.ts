@@ -13,6 +13,7 @@ import type {
 	ZoomRegion,
 } from "../../types";
 import type { ClipSequenceSpan, TimelineShortcutBindings } from "../core/timelineTypes";
+import { useTransportStore } from "../../state/transportStore";
 import type { TimelineEditorHandle } from "../TimelineEditor";
 import { useTimelineAudioActions } from "./actions/useTimelineAudioActions";
 import { useTimelineCaptionActions } from "./actions/useTimelineCaptionActions";
@@ -121,6 +122,11 @@ export function useTimelineEditorRuntime({
 	keyShortcuts,
 	isTimelineFocusedRef,
 }: UseTimelineEditorRuntimeParams) {
+	const transportStore = useTransportStore();
+	const getLiveCurrentTimeMs = useCallback(
+		() => (transportStore ? transportStore.getTimeMs() : currentTimeMs),
+		[currentTimeMs, transportStore],
+	);
 	const {
 		keyframes,
 		selectedKeyframeId,
@@ -147,6 +153,7 @@ export function useTimelineEditorRuntime({
 	} = useTimelineSelection({
 		totalMs,
 		currentTimeMs,
+		getCurrentTimeMs: getLiveCurrentTimeMs,
 		zoomRegions,
 		clipRegions,
 		annotationRegions,
@@ -211,7 +218,7 @@ export function useTimelineEditorRuntime({
 		handleAddZoom,
 		handleSuggestZooms,
 	} = useTimelineZoomActions({
-		timeline: { videoDuration, totalMs, currentTimeMs },
+		timeline: { videoDuration, totalMs, currentTimeMs, getCurrentTimeMs: getLiveCurrentTimeMs },
 		regions: { zoom: zoomRegions, clip: clipRegions },
 		cursorTelemetry,
 		options: { disableSuggestedZooms },
@@ -232,11 +239,11 @@ export function useTimelineEditorRuntime({
 		if (!videoDuration || videoDuration === 0 || totalMs === 0 || !onClipSplit) {
 			return;
 		}
-		onClipSplit(currentTimeMs);
-	}, [videoDuration, totalMs, currentTimeMs, onClipSplit]);
+		onClipSplit(getLiveCurrentTimeMs());
+	}, [videoDuration, totalMs, getLiveCurrentTimeMs, onClipSplit]);
 
 	const { handleAddAudio } = useTimelineAudioActions({
-		timeline: { videoDuration, totalMs, currentTimeMs },
+		timeline: { videoDuration, totalMs, currentTimeMs, getCurrentTimeMs: getLiveCurrentTimeMs },
 		regions: { audio: audioRegions },
 		onAudioAdded,
 	});
@@ -253,12 +260,17 @@ export function useTimelineEditorRuntime({
 			}
 
 			const latestStartPos = Math.max(0, totalMs - defaultDuration);
-			const startPos = Math.max(0, Math.min(currentTimeMs, latestStartPos));
+			const startPos = Math.max(0, Math.min(getLiveCurrentTimeMs(), latestStartPos));
 			const endPos = Math.min(startPos + defaultDuration, totalMs);
 			onAnnotationAdded({ start: startPos, end: endPos }, trackIndex);
 		},
-		[videoDuration, totalMs, currentTimeMs, defaultRegionDurationMs, onAnnotationAdded],
+		[videoDuration, totalMs, getLiveCurrentTimeMs, defaultRegionDurationMs, onAnnotationAdded],
 	);
+
+	// 稳定化快捷键回调引用，防止播放期每秒 60-120 次反复解绑重绑 window keydown 监听器
+	const handleAddAnnotationFromShortcut = useCallback(() => {
+		handleAddAnnotation();
+	}, [handleAddAnnotation]);
 
 	useTimelineKeyboardShortcuts({
 		isMac,
@@ -277,7 +289,7 @@ export function useTimelineEditorRuntime({
 		addKeyframe,
 		handleAddZoom,
 		handleSplitClip,
-		handleAddAnnotation: () => handleAddAnnotation(),
+		handleAddAnnotation: handleAddAnnotationFromShortcut,
 		deleteSelectedKeyframe,
 		deleteSelectedZoom,
 		deleteSelectedClip,

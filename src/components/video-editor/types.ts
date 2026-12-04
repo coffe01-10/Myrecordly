@@ -415,7 +415,8 @@ export function trimsToClips(trims: TrimRegion[], totalDurationMs: number): Clip
 		if (trim.startMs > cursor) {
 			clips.push({ id: `clip-${clipId++}`, startMs: cursor, endMs: trim.startMs, speed: 1 });
 		}
-		cursor = trim.endMs;
+		// 防止重叠 Trim 导致 cursor 回退生成重复重叠 Clip
+		cursor = Math.max(cursor, trim.endMs);
 	}
 	if (cursor < totalDurationMs) {
 		clips.push({ id: `clip-${clipId++}`, startMs: cursor, endMs: totalDurationMs, speed: 1 });

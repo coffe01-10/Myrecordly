@@ -171,27 +171,46 @@ export function stopWindowBoundsCapture() {
 	setSelectedWindowBounds(null);
 }
 
-async function refreshSelectedWindowBounds() {
+let boundsRefreshInFlight = false;
+let boundsCaptureGeneration = 0;
+
+async function refreshSelectedWindowBounds(generation: number) {
 	if (!selectedSource?.id?.startsWith("window:")) {
 		setSelectedWindowBounds(null);
 		return;
 	}
-
-	let bounds: WindowBounds | null = null;
-
-	if (process.platform === "darwin") {
-		bounds = await resolveMacWindowBounds(selectedSource);
-	} else if (process.platform === "win32") {
-		bounds = await resolveWindowsWindowBounds(selectedSource);
-	} else if (process.platform === "linux") {
-		bounds = await resolveLinuxWindowBounds(selectedSource);
+	// 防重入互斥锁：避免 Windows PowerShell + Add-Type 单次耗时超过周期时后台无限并发堆叠进程
+	if (boundsRefreshInFlight) {
+		return;
 	}
+	boundsRefreshInFlight = true;
+	try {
+		let bounds: WindowBounds | null = null;
 
-	setSelectedWindowBounds(bounds);
+		if (process.platform === "darwin") {
+			bounds = await resolveMacWindowBounds(selectedSource);
+		} else if (process.platform === "win32") {
+			bounds = await resolveWindowsWindowBounds(selectedSource);
+		} else if (process.platform === "linux") {
+			bounds = await resolveLinuxWindowBounds(selectedSource);
+		}
+
+		if (generation !== boundsCaptureGeneration) {
+			return;
+		}
+		// 单次探测超时返回 null 时保留上一次有效窗口坐标，避免光标瞬间跳变
+		if (bounds) {
+			setSelectedWindowBounds(bounds);
+		}
+	} finally {
+		boundsRefreshInFlight = false;
+	}
 }
 
 export function startWindowBoundsCapture() {
 	stopWindowBoundsCapture();
+	boundsCaptureGeneration += 1;
+	const generation = boundsCaptureGeneration;
 
 	if (
 		!["darwin", "win32", "linux"].includes(process.platform) ||
@@ -200,10 +219,12 @@ export function startWindowBoundsCapture() {
 		return;
 	}
 
-	void refreshSelectedWindowBounds();
+	void refreshSelectedWindowBounds(generation);
+	// Windows 上每次探测需派生外部进程，将轮询周期收敛至 1000ms 并受防重入锁保护
+	const pollIntervalMs = process.platform === "win32" ? 1000 : 250;
 	setWindowBoundsCaptureInterval(
 		setInterval(() => {
-			void refreshSelectedWindowBounds();
-		}, 250),
+			void refreshSelectedWindowBounds(generation);
+		}, pollIntervalMs),
 	);
 }

@@ -36,9 +36,11 @@ export function useRawLibrary(enabled: boolean) {
 			const result = await window.electronAPI.listRecordings(true);
 			if (!result.success) throw Error(result.error);
 			const names = loadNames();
+			// 将 localStorage 读取与 JSON 解析移出 filter 循环，复杂度从 O(N) 次同步 JSON.parse 降至 O(1)
+			const hidden = new Set(loadHidden());
 			setEntries(
 				result.value
-					.filter((entry) => !loadHidden().includes(entry.path))
+					.filter((entry) => !hidden.has(entry.path))
 					.map((rawSource) => ({
 						path: rawSource.path,
 						name: names[rawSource.path] || rawSource.name,

@@ -24,6 +24,7 @@ export function ProjectThumbnail({
 	const host = useRef<HTMLDivElement>(null);
 	const finish = useCallback(() => setPreview(null), []);
 	useEffect(() => {
+		void revision;
 		if (
 			!previewActive ||
 			!projectPath ||

@@ -6,6 +6,7 @@ import type { loadEditorPreferences } from "../editorPreferences";
 import type { TimelineEditorHandle } from "../timeline/TimelineEditor";
 import type { CropRegion, EditorEffectSection } from "../types";
 import type { VideoPlaybackRef } from "../VideoPlayback";
+import { createTransportStore } from "./transportStore";
 
 type SessionPresentation = {
 	hideOverlayCursorByDefault?: boolean;
@@ -22,6 +23,7 @@ export function useEditorUiState(
 	);
 	const [isPlaying, setIsPlaying] = useState(false);
 	const [currentTime, setCurrentTime] = useState(0);
+	const transportStore = useMemo(() => createTransportStore(0), []);
 	const [duration, setDuration] = useState(0);
 	const [sessionShowCursorOverride, setSessionShowCursorOverride] = useState<boolean | null>(
 		null,
@@ -114,6 +116,7 @@ export function useEditorUiState(
 
 	return {
 		appPlatform,
+		transportStore,
 		isPlaying,
 		setIsPlaying,
 		currentTime,

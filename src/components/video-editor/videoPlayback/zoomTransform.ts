@@ -107,12 +107,14 @@ function resetMotionEffects(
 		motionBlurFilter.velocity = { x: 0, y: 0 };
 		motionBlurFilter.kernelSize = 5;
 		motionBlurFilter.offset = 0;
+		motionBlurFilter.enabled = false;
 	}
 
 	if (zoomBlurFilter) {
 		zoomBlurFilter.strength = 0;
 		zoomBlurFilter.innerRadius = 0;
 		zoomBlurFilter.radius = -1;
+		zoomBlurFilter.enabled = false;
 	}
 
 	if (motionBlurState) {
@@ -406,15 +408,22 @@ function applyCameraStepBlur({
 	motionBlurFilter: MotionBlurFilter;
 	zoomBlurFilter?: ZoomBlurFilter | null;
 }) {
+	const hasMoveBlur =
+		Math.abs(analysis.moveBlurVelocity.x) > 0.05 ||
+		Math.abs(analysis.moveBlurVelocity.y) > 0.05;
 	motionBlurFilter.velocity = analysis.moveBlurVelocity;
 	motionBlurFilter.kernelSize = DIRECTIONAL_BLUR_KERNEL_SIZE;
 	motionBlurFilter.offset = analysis.moveBlurOffset;
+	// 静止帧关闭 Filter Pass，避免每帧分配 4K 临时 FBO 空跑 13-tap 模糊着色器
+	motionBlurFilter.enabled = hasMoveBlur;
 
 	if (zoomBlurFilter) {
+		const hasZoomBlur = analysis.zoomStrength > 0.001;
 		zoomBlurFilter.center = analysis.zoomCenter;
 		zoomBlurFilter.strength = analysis.zoomStrength;
 		zoomBlurFilter.innerRadius = 0;
 		zoomBlurFilter.radius = -1;
+		zoomBlurFilter.enabled = hasZoomBlur;
 	}
 }
 
@@ -536,8 +545,10 @@ export function applyZoomTransform({
 			motionBlurFilter.velocity = { x: 0, y: 0 };
 			motionBlurFilter.kernelSize = DIRECTIONAL_BLUR_KERNEL_SIZE;
 			motionBlurFilter.offset = 0;
+			motionBlurFilter.enabled = false;
 			if (zoomBlurFilter) {
 				zoomBlurFilter.strength = 0;
+				zoomBlurFilter.enabled = false;
 			}
 		} else {
 			const dtMs = Math.min(80, Math.max(1, now - motionBlurState.lastFrameTimeMs));

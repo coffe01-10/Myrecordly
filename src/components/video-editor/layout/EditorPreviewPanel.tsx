@@ -1,5 +1,6 @@
 import { PreviewVolumeControl } from "./PreviewVolumeControl";
-import type { Dispatch, RefObject, SetStateAction } from "react";
+import { memo, type Dispatch, type RefObject, type SetStateAction, useEffect, useRef } from "react";
+import { useTransportStore } from "../state/transportStore";
 import { Button } from "@/components/ui/button";
 import {
 	DropdownMenu,
@@ -76,6 +77,48 @@ function formatTime(seconds: number) {
 	const secs = Math.floor(seconds % 60);
 	return `${mins}:${secs.toString().padStart(2, "0")}`;
 }
+
+/** 播放期直写 textContent 的时间码叶子组件，零 React 重渲染 */
+const TransportTimecode = memo(function TransportTimecode({
+	fallbackTime,
+}: {
+	fallbackTime: number;
+}) {
+	const transportStore = useTransportStore();
+	const spanRef = useRef<HTMLSpanElement>(null);
+	const lastLabelRef = useRef<string>("");
+
+	useEffect(() => {
+		const updateLabel = (timeSec: number) => {
+			const label = formatTime(timeSec);
+			if (label === lastLabelRef.current) return;
+			lastLabelRef.current = label;
+			if (spanRef.current) {
+				spanRef.current.textContent = label;
+			}
+		};
+		if (!transportStore) {
+			updateLabel(fallbackTime);
+			return;
+		}
+		updateLabel(transportStore.getTime());
+		return transportStore.subscribe((snapshot) => {
+			updateLabel(snapshot.timelineTime);
+		});
+	}, [fallbackTime, transportStore]);
+
+	const initialLabel = formatTime(transportStore ? transportStore.getTime() : fallbackTime);
+	lastLabelRef.current = initialLabel;
+
+	return (
+		<span
+			ref={spanRef}
+			className="mr-1 text-[10px] font-medium tabular-nums text-muted-foreground"
+		>
+			{initialLabel}
+		</span>
+	);
+});
 
 export function EditorPreviewPanel(props: Props) {
 	const {
@@ -195,7 +238,6 @@ export function EditorPreviewPanel(props: Props) {
 									playbackRef={videoPlaybackRef}
 									currentTime={currentTime}
 									isPlaying={isPlaying}
-									previewVolume={previewVolume}
 									suspendRendering={suspendRendering}
 									appearance={appearance}
 									timeline={timeline}
@@ -301,9 +343,7 @@ export function EditorPreviewPanel(props: Props) {
 
 				<div className="editor-playback-center z-10 flex items-center justify-center">
 					<div className="pointer-events-auto flex items-center gap-1.5">
-						<span className="mr-1 text-[10px] font-medium tabular-nums text-muted-foreground">
-							{formatTime(projection.timelinePlayheadTime)}
-						</span>
+						<TransportTimecode fallbackTime={projection.timelinePlayheadTime} />
 						<Button
 							variant="ghost"
 							size="icon"

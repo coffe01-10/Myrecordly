@@ -67,14 +67,32 @@ export function useProjectSaveActions({
 		setProjectBrowserOpen,
 	} = project;
 	const savingNameRef = useRef(false);
-	const activePathRef = useRef(currentProjectPath);
-	const activeSourceRef = useRef(currentSourcePath);
+	// First save and rename can change the target path for the same queued project.
+	const activeProjectRef = useRef({
+		path: currentProjectPath,
+		source: currentSourcePath,
+		id: lastSavedSnapshot?.projectId ?? null,
+	});
 	useLayoutEffect(() => {
-		activePathRef.current = currentProjectPath;
-	}, [currentProjectPath]);
-	useLayoutEffect(() => {
-		activeSourceRef.current = currentSourcePath;
-	}, [currentSourcePath]);
+		const active = activeProjectRef.current;
+		const id = lastSavedSnapshot?.projectId ?? null;
+		if (active.path !== currentProjectPath || active.source !== currentSourcePath) {
+			activeProjectRef.current = { path: currentProjectPath, source: currentSourcePath, id };
+		} else if (id) {
+			active.id = id;
+		}
+	}, [currentProjectPath, currentSourcePath, lastSavedSnapshot?.projectId]);
+	const getProjectDataForSave = useCallback(
+		(source: string, id: string | null) => {
+			if (currentProjectSnapshot?.videoPath === source) {
+				return id && currentProjectSnapshot.projectId !== id
+					? { ...currentProjectSnapshot, projectId: id }
+					: currentProjectSnapshot;
+			}
+			return createProjectData(source, currentPersistedEditorState, id);
+		},
+		[currentPersistedEditorState, currentProjectSnapshot],
+	);
 	const autosaveTimeoutRef = useRef<number | null>(null);
 	const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve());
 	const clearPendingAutosave = useCallback(() => {
@@ -93,14 +111,12 @@ export function useProjectSaveActions({
 			return queueSave(async () => {
 				// An in-flight save must finish before Trash, or it can recreate the file.
 				const result = await window.electronAPI.trashProjectFiles(paths);
-				const currentProjectDeleted = Boolean(
-					activePathRef.current && result.deleted.includes(activePathRef.current),
-				);
+				const activePath = activeProjectRef.current.path;
+				const currentProjectDeleted = Boolean(activePath && result.deleted.includes(activePath));
 				if (currentProjectDeleted) {
 					clearPendingAutosave();
 					// Invalidate saves queued with the deleted project's source before React rerenders.
-					activePathRef.current = null;
-					activeSourceRef.current = null;
+					activeProjectRef.current = { path: null, source: null, id: null };
 				}
 				return { ...result, currentProjectDeleted };
 			});
@@ -115,35 +131,29 @@ export function useProjectSaveActions({
 				return openProjectSaveDialog(
 					projectDisplayName || t("editor.project.untitledProject", "Untitled Project"),
 				);
+			const session = activeProjectRef.current;
+			if (session.path !== currentProjectPath || session.source !== currentSourcePath) {
+				return false;
+			}
 			return queueSave(async () => {
-				if (activeSourceRef.current !== currentSourcePath) return false;
+				if (activeProjectRef.current !== session) return false;
 				if (!currentSourcePath) {
 					if (!options?.silent)
 						toast.error(t("editor.project.noVideoLoaded", "No video loaded"));
 					return false;
 				}
-
 				const captureThumbnail = options?.captureThumbnail ?? true;
 				const refreshLibrary = options?.refreshLibraryAfterSave ?? true;
 				try {
-					const projectData =
-						currentProjectSnapshot?.videoPath === currentSourcePath
-							? currentProjectSnapshot
-							: createProjectData(
-									currentSourcePath,
-									currentPersistedEditorState,
-									lastSavedSnapshot?.projectId ?? null,
-								);
+					const projectData = getProjectDataForSave(currentSourcePath, session.id);
 					const fileNameBase =
 						currentSourcePath
 							.split(/[\\/]/)
 							.pop()
 							?.replace(/\.[^.]+$/, "") || `project-${Date.now()}`;
-					const targetPath = forceSaveAs
-						? undefined
-						: (activePathRef.current ?? undefined);
-
 					const thumbnail = captureThumbnail ? await captureCover() : undefined;
+					if (activeProjectRef.current !== session) return false;
+					const targetPath = session.path;
 					const result = !targetPath
 						? await window.electronAPI.createProjectFile(projectData, thumbnail)
 						: await window.electronAPI.saveProjectFile(
@@ -165,19 +175,16 @@ export function useProjectSaveActions({
 						return false;
 					}
 
-					if (activeSourceRef.current !== currentSourcePath) return true;
+					if (activeProjectRef.current !== session) return true;
 					if (result.warning && !options?.silent) toast.warning(result.warning);
+					session.id = result.projectId ?? projectData.projectId ?? null;
 					if (result.path) {
-						activePathRef.current = result.path;
+						session.path = result.path;
 						setCurrentProjectPath(result.path);
 					}
 					setLastSavedSnapshot(
 						cloneStructured(
-							createProjectData(
-								projectData.videoPath,
-								projectData.editor,
-								result.projectId ?? projectData.projectId ?? null,
-							),
+							createProjectData(projectData.videoPath, projectData.editor, session.id),
 						),
 					);
 					if (refreshLibrary) await refreshProjectLibrary();
@@ -196,10 +203,9 @@ export function useProjectSaveActions({
 		[
 			clearPendingAutosave,
 			queueSave,
+			currentProjectPath,
 			currentSourcePath,
-			currentProjectSnapshot,
-			currentPersistedEditorState,
-			lastSavedSnapshot,
+			getProjectDataForSave,
 			setCurrentProjectPath,
 			setLastSavedSnapshot,
 			openProjectSaveDialog,
@@ -246,22 +252,22 @@ export function useProjectSaveActions({
 				return false;
 			}
 			clearPendingAutosave();
+			const session = activeProjectRef.current;
+			if (session.path !== currentProjectPath || session.source !== currentSourcePath) {
+				return false;
+			}
 			return queueSave(async () => {
-				if (activeSourceRef.current !== currentSourcePath) return false;
-				const projectData =
-					currentProjectSnapshot?.videoPath === currentSourcePath
-						? currentProjectSnapshot
-						: createProjectData(
-								currentSourcePath,
-								currentPersistedEditorState,
-								lastSavedSnapshot?.projectId ?? null,
-							);
-				const previousPath = activePathRef.current;
+				if (activeProjectRef.current !== session) return false;
+				const projectData = getProjectDataForSave(currentSourcePath, session.id);
+				const thumbnail = await captureCover();
+				if (activeProjectRef.current !== session) return false;
+				const previousPath = session.path;
 				const result = await window.electronAPI.saveProjectFileNamed(
 					projectData,
 					trimmedName,
-					await captureCover(),
+					thumbnail,
 					mode,
+					previousPath,
 				);
 				if (result.canceled) {
 					toast.info(t("editor.project.saveCanceled", "Project save canceled"));
@@ -273,7 +279,6 @@ export function useProjectSaveActions({
 					);
 					return false;
 				}
-				if (activeSourceRef.current !== currentSourcePath) return true;
 				if (result.warning) toast.warning(result.warning);
 				if (
 					mode === "rename" &&
@@ -293,8 +298,19 @@ export function useProjectSaveActions({
 						);
 					}
 				}
+				if (activeProjectRef.current !== session) return true;
+				const projectId = result.projectId ?? projectData.projectId ?? null;
 				if (result.path) {
-					activePathRef.current = result.path;
+					if (mode === "copy" && previousPath !== result.path) {
+						activeProjectRef.current = {
+							path: result.path,
+							source: currentSourcePath,
+							id: projectId,
+						};
+					} else {
+						session.path = result.path;
+						session.id = projectId;
+					}
 					setCurrentProjectPath(result.path);
 				}
 				setLastSavedSnapshot(
@@ -302,7 +318,7 @@ export function useProjectSaveActions({
 						createProjectData(
 							projectData.videoPath,
 							projectData.editor,
-							result.projectId ?? projectData.projectId ?? null,
+							projectId,
 						),
 					),
 				);
@@ -314,10 +330,9 @@ export function useProjectSaveActions({
 		[
 			clearPendingAutosave,
 			queueSave,
+			currentProjectPath,
 			currentSourcePath,
-			currentProjectSnapshot,
-			currentPersistedEditorState,
-			lastSavedSnapshot,
+			getProjectDataForSave,
 			setCurrentProjectPath,
 			setLastSavedSnapshot,
 			captureCover,

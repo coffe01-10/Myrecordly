@@ -109,18 +109,14 @@ export default defineConfig(({ mode }) => ({
 			"@": path.resolve(__dirname, "src"),
 		},
 	},
+	worker: {
+		// PixiJS v8 在 Worker 内存在按需动态 import()，必须使用 ES Module Worker 格式打包
+		format: "es",
+	},
 	optimizeDeps: {
 		entries: ["index.html"],
 		// React Aria imports this CommonJS shim through its ESM collection modules.
 		include: ["use-sync-external-store/shim"],
-		exclude: [
-			"react-icons/bs",
-			"react-icons/fa",
-			"react-icons/fa6",
-			"react-icons/fi",
-			"react-icons/md",
-			"react-icons/rx",
-		],
 	},
 	build: {
 		target: "esnext",
@@ -140,7 +136,7 @@ export default defineConfig(({ mode }) => ({
 			output: {
 				manualChunks: {
 					"react-vendor": ["react", "react-dom"],
-					"video-processing": ["mediabunny", "mp4box", "@fix-webm-duration/fix"],
+					"video-processing": ["mediabunny", "@fix-webm-duration/fix"],
 				},
 			},
 		},

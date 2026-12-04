@@ -8,8 +8,8 @@ const MAX_WAVEFORM_PEAKS = 200_000;
 const MAX_WAVEFORM_CACHE_ENTRIES = 24;
 
 export class WaveformGenerator {
-	private audioContext: AudioContext;
-	private worker: Worker;
+	private audioContext: AudioContext | null = null;
+	private worker: Worker | null = null;
 	private peaksCache = new VersionedWaveformCache<AudioPeaksData>(MAX_WAVEFORM_CACHE_ENTRIES);
 	private pending = new Map<string, Promise<AudioPeaksData>>();
 	private workerRequestSeq = 0;
@@ -18,15 +18,24 @@ export class WaveformGenerator {
 		{ resolve: (data: AudioPeaksData | null) => void; reject: (err: Error) => void }
 	>();
 
-	constructor() {
-		this.audioContext = new (
-			window.AudioContext ||
-			(window as typeof window & { webkitAudioContext?: typeof AudioContext })
-				.webkitAudioContext
-		)();
-		this.worker = new WorkerConstructor();
+	// 惰性初始化 AudioContext 与 Worker，避免应用启动停留在 Dashboard/HUD 时提前占用音频与线程资源
+	private getAudioContext(): AudioContext {
+		if (!this.audioContext) {
+			this.audioContext = new (
+				window.AudioContext ||
+				(window as typeof window & { webkitAudioContext?: typeof AudioContext })
+					.webkitAudioContext
+			)();
+		}
+		return this.audioContext;
+	}
 
-		this.worker.addEventListener(
+	private getWorker(): Worker {
+		if (this.worker) {
+			return this.worker;
+		}
+		const worker = new WorkerConstructor();
+		worker.addEventListener(
 			"message",
 			(
 				event: MessageEvent<{
@@ -49,16 +58,27 @@ export class WaveformGenerator {
 			},
 		);
 
-		this.worker.addEventListener("error", (error: ErrorEvent) => {
+		worker.addEventListener("error", (error: ErrorEvent) => {
 			console.error("[WaveformGenerator] Worker fatal error:", error);
 			const fatalError = error.error ?? new Error(error.message || "Worker crashed");
 
-			// Reject all pending requests if the worker itself crashes
+			// Worker 崩溃时清空句柄，确保下次请求可自动重建而非永久悬空
+			if (this.worker === worker) {
+				this.worker = null;
+			}
+			try {
+				worker.terminate();
+			} catch {
+				// 忽略已崩溃 Worker 的终止异常
+			}
 			for (const resolver of this.workerResolvers.values()) {
 				resolver.reject(fatalError);
 			}
 			this.workerResolvers.clear();
 		});
+
+		this.worker = worker;
+		return worker;
 	}
 
 	private runWorker(
@@ -70,7 +90,7 @@ export class WaveformGenerator {
 			const requestId = ++this.workerRequestSeq;
 			this.workerResolvers.set(requestId, { resolve, reject });
 
-			this.worker.postMessage(
+			this.getWorker().postMessage(
 				{
 					requestId,
 					...input,
@@ -83,7 +103,7 @@ export class WaveformGenerator {
 	private async decodeWithWebAudio(url: string, peakCount: number) {
 		const response = await fetch(url);
 		if (!response.ok) throw new Error(`Failed to load media: ${response.status}`);
-		const decoded = await this.audioContext.decodeAudioData(await response.arrayBuffer());
+		const decoded = await this.getAudioContext().decodeAudioData(await response.arrayBuffer());
 		const samples = Math.min(
 			MAX_WAVEFORM_PEAKS,
 			Math.max(peakCount, Math.floor(decoded.duration * 500)),
@@ -115,31 +135,10 @@ export class WaveformGenerator {
 		if (inflight) return inflight;
 
 		const request = (async () => {
+			// 99.5 分位归一化已迁至 Worker 内以 O(N) 直方图完成，主线程零阻塞
 			const result =
 				(await this.runWorker({ url, samples: peakCount })) ??
 				(await this.decodeWithWebAudio(url, peakCount));
-			const { peaks } = result;
-
-			// Robust Normalization: Use 99.5th percentile to avoid being squashed by a single loud spike/pop
-			let max = 0;
-			const sortedPeaks = peaks.slice().sort();
-			const percentileIndex = Math.floor(sortedPeaks.length * 0.995);
-			const robustMax = sortedPeaks[percentileIndex] || 0;
-
-			// Fallback to absolute max if the percentile is zero (very quiet file)
-			if (robustMax === 0) {
-				for (let i = 0; i < peaks.length; i++) {
-					if (peaks[i] > max) max = peaks[i];
-				}
-			} else {
-				max = robustMax;
-			}
-
-			if (max > 0) {
-				for (let i = 0; i < peaks.length; i++) {
-					peaks[i] = Math.min(1.0, peaks[i] / max);
-				}
-			}
 
 			this.peaksCache.setIfCurrent(cacheScope, cacheKey, result);
 			this.pending.delete(cacheKey);

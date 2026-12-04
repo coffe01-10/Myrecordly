@@ -362,19 +362,53 @@ export class VideoIndexLibrary {
 			throw new Error(
 				"Inspect a known segment or a source range of up to 30 seconds inside the video",
 			);
+		if (options.crop) {
+			const { x, y, width, height } = options.crop;
+			if (
+				typeof x !== "number" ||
+				typeof y !== "number" ||
+				typeof width !== "number" ||
+				typeof height !== "number" ||
+				!Number.isFinite(x) ||
+				!Number.isFinite(y) ||
+				!Number.isFinite(width) ||
+				!Number.isFinite(height) ||
+				x < 0 ||
+				y < 0 ||
+				width <= 0 ||
+				height <= 0 ||
+				x + width > 1 ||
+				y + height > 1
+			) {
+				throw new Error("Crop must stay inside the source frame");
+			}
+		}
+		const rawCount = options.frameCount ?? 8;
 		if (
-			options.crop &&
-			(options.crop.x + options.crop.width > 1 || options.crop.y + options.crop.height > 1)
-		)
-			throw new Error("Crop must stay inside the source frame");
-		const count = options.frameCount ?? 8;
+			typeof rawCount !== "number" ||
+			!Number.isInteger(rawCount) ||
+			rawCount < 1 ||
+			rawCount > 60
+		) {
+			throw new Error("frameCount must be an integer between 1 and 60");
+		}
+		const rawWidth = options.width ?? 960;
+		if (
+			typeof rawWidth !== "number" ||
+			!Number.isInteger(rawWidth) ||
+			rawWidth < 64 ||
+			rawWidth > 3840
+		) {
+			throw new Error("width must be an integer between 64 and 3840");
+		}
+		const count = rawCount;
 		const frames = [];
 		for (let i = 0; i < count; i++)
 			frames.push(
 				await extractFrame(
 					index.path,
 					startMs + ((endMs - startMs) * (i + 0.5)) / count,
-					options.width ?? 960,
+					rawWidth,
 					{ crop: options.crop },
 				),
 			);

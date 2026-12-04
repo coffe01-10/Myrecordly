@@ -10,6 +10,10 @@ const windowsCaptureSource = readFileSync(
 	fileURLToPath(new URL("../../native/wgc-capture/src/wgc_session.cpp", import.meta.url)),
 	"utf8",
 );
+const mfEncoderSource = readFileSync(
+	fileURLToPath(new URL("../../native/wgc-capture/src/mf_encoder.cpp", import.meta.url)),
+	"utf8",
+);
 
 vi.mock("electron", () => ({
 	app: {
@@ -126,5 +130,16 @@ describe("native Windows window capture", () => {
 	it("does not expose desktop pixels when the selected window shrinks", () => {
 		expect(windowsCaptureSource).toContain("(std::min)(mappedWidth");
 		expect(windowsCaptureSource).toContain("ClearRenderTargetView");
+	});
+
+	it("enables D3D11 video support and multithread protection for GPU zero-copy encoding", () => {
+		expect(windowsCaptureSource).toContain("D3D11_CREATE_DEVICE_VIDEO_SUPPORT");
+		expect(windowsCaptureSource).toContain("SetMultithreadProtected(TRUE)");
+		expect(mfEncoderSource).toContain("MFCreateDXGIDeviceManager");
+		expect(mfEncoderSource).toContain("MF_SINK_WRITER_D3D_MANAGER");
+		expect(mfEncoderSource).toContain("VideoProcessorBlt");
+		expect(mfEncoderSource).toContain("MFCreateDXGISurfaceBuffer");
+		expect(mfEncoderSource).toContain("DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709");
+		expect(mfEncoderSource).toContain("initializeCpuFallbackLocked");
 	});
 });

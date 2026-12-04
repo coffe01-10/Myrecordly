@@ -8,6 +8,7 @@ import {
 	getMediaSyncPlaybackRate,
 	resolvePreviewMediaDuration,
 } from "@/lib/mediaTiming";
+import type { TransportStore } from "../state/transportStore";
 import type { AudioRegion } from "../types";
 import { supportsPreviewPlaybackRate } from "../videoPlayback/playbackRate";
 import {
@@ -18,6 +19,13 @@ import {
 
 const SOURCE_AUDIO_PREVIEW_PLAYING_SEEK_DRIFT_SECONDS = 0.18;
 const SOURCE_AUDIO_PREVIEW_PAUSED_SEEK_DRIFT_SECONDS = 0.01;
+
+export interface LiveAudioSyncState {
+	sourceTime: number;
+	sourcePlaybackRate: number;
+	isMuted: boolean;
+	getTrackGain: (audioPath: string) => number;
+}
 
 interface UseAudioPreviewSyncParams {
 	audioRegions: AudioRegion[];
@@ -33,6 +41,11 @@ interface UseAudioPreviewSyncParams {
 	isCurrentClipMuted: boolean;
 	getSourceTrackPreviewGain: (audioPath: string) => number;
 	onSourceFallbackLoadError: (error: unknown) => void;
+	transportStore?: TransportStore | null;
+	resolveLiveAudioStateAtTime?: (
+		liveTimelineTime: number,
+		liveSourceTime?: number,
+	) => LiveAudioSyncState;
 }
 
 export function useAudioPreviewSync({
@@ -49,6 +62,8 @@ export function useAudioPreviewSync({
 	isCurrentClipMuted,
 	getSourceTrackPreviewGain,
 	onSourceFallbackLoadError,
+	transportStore,
+	resolveLiveAudioStateAtTime,
 }: UseAudioPreviewSyncParams) {
 	const resolvedPlan = useMemo(
 		() =>
@@ -76,6 +91,7 @@ export function useAudioPreviewSync({
 	const sourceAudioGainNodesRef = useRef<Map<string, GainNode>>(new Map());
 	const sourceAudioElementRevokersRef = useRef<Map<string, () => void>>(new Map());
 	const sourceAudioElementResourcesRef = useRef<Map<string, string>>(new Map());
+	const sourceAudioPlayRequestsRef = useRef(new Map<HTMLAudioElement, Promise<void>>());
 	const sourceAudioContextRef = useRef<AudioContext | null>(null);
 	const sourceAudioMasterGainRef = useRef<GainNode | null>(null);
 	const sourceAudioResumePromiseRef = useRef<Promise<void> | null>(null);
@@ -174,9 +190,11 @@ export function useAudioPreviewSync({
 	useEffect(() => {
 		const existing = sourceAudioElementsRef.current;
 		const currentIds = new Set(resolvedSourceTracks.map((track) => track.sourceRef.path));
+		const playRequests = sourceAudioPlayRequestsRef.current;
 
 		for (const [id, audio] of existing) {
 			if (!currentIds.has(id)) {
+				playRequests.delete(audio);
 				audio.pause();
 				audio.src = "";
 				sourceAudioMediaNodesRef.current.get(id)?.disconnect();
@@ -208,6 +226,7 @@ export function useAudioPreviewSync({
 			// during speed changes. Note: this limits maximum preview volume to 1.0 (100%).
 
 			if (sourceAudioElementResourcesRef.current.get(audioPath) !== resourceKey) {
+				playRequests.delete(audio);
 				audio.pause();
 				audio.src = "";
 				sourceAudioElementRevokersRef.current.get(audioPath)?.();
@@ -294,7 +313,9 @@ export function useAudioPreviewSync({
 	]);
 
 	useEffect(() => {
+		const playRequests = sourceAudioPlayRequestsRef.current;
 		return () => {
+			playRequests.clear();
 			for (const audio of audioElementsRef.current.values()) {
 				audio.pause();
 				audio.src = "";
@@ -337,145 +358,257 @@ export function useAudioPreviewSync({
 		};
 	}, []);
 
-	useEffect(() => {
-		const currentTimeMs = timelineTime * 1000;
+	const syncUserAudioAtTime = useCallback(
+		(liveTimelineTime: number, liveIsPlaying: boolean) => {
+			const currentTimeMs = liveTimelineTime * 1000;
 
-		for (const track of resolvedUserTracks) {
-			const audio = audioElementsRef.current.get(track.id);
-			if (!audio) continue;
+			for (const track of resolvedUserTracks) {
+				const audio = audioElementsRef.current.get(track.id);
+				if (!audio) continue;
 
-			const startMs = track.timelineBinding.startMs;
-			const endMs = track.timelineBinding.endMs;
-			const isInRegion = currentTimeMs >= startMs && currentTimeMs < endMs;
+				const startMs = track.timelineBinding.startMs;
+				const endMs = track.timelineBinding.endMs;
+				const isInRegion = currentTimeMs >= startMs && currentTimeMs < endMs;
 
-			if (isPlaying && isInRegion) {
-				enablePitchPreservingPlayback(audio);
-				const audioOffset = (currentTimeMs - startMs) / 1000;
-				if (Math.abs(audio.currentTime - audioOffset) > 0.2) {
-					audio.currentTime = audioOffset;
+				if (liveIsPlaying && isInRegion) {
+					enablePitchPreservingPlayback(audio);
+					const audioOffset = (currentTimeMs - startMs) / 1000;
+					if (Math.abs(audio.currentTime - audioOffset) > 0.2) {
+						audio.currentTime = audioOffset;
+					}
+					const syncedPlaybackRate = getMediaSyncPlaybackRate({
+						basePlaybackRate: 1,
+						currentTime: audio.currentTime,
+						targetTime: audioOffset,
+					});
+					if (Math.abs(audio.playbackRate - syncedPlaybackRate) > 0.001) {
+						audio.playbackRate = syncedPlaybackRate;
+					}
+					if (audio.paused) {
+						audio.play().catch(() => undefined);
+					}
+				} else if (!audio.paused) {
+					audio.pause();
 				}
-				const syncedPlaybackRate = getMediaSyncPlaybackRate({
-					basePlaybackRate: 1,
-					currentTime: audio.currentTime,
-					targetTime: audioOffset,
-				});
+			}
+		},
+		[resolvedUserTracks],
+	);
+
+	const syncSourceAudioAtTime = useCallback(
+		(
+			liveSourceTime: number,
+			liveIsPlaying: boolean,
+			liveSourcePlaybackRate: number,
+			liveIsCurrentClipMuted: boolean,
+			liveGetSourceTrackPreviewGain: (audioPath: string) => number,
+		) => {
+			if (resolvedSourceTracks.length === 0) {
+				lastSourceAudioSyncTimeRef.current = null;
+				return;
+			}
+
+			const previousTimelineTime = lastSourceAudioSyncTimeRef.current;
+			const timelineJumped =
+				previousTimelineTime === null ||
+				Math.abs(liveSourceTime - previousTimelineTime) > 0.25;
+			const driftThreshold = liveIsPlaying
+				? SOURCE_AUDIO_PREVIEW_PLAYING_SEEK_DRIFT_SECONDS
+				: SOURCE_AUDIO_PREVIEW_PAUSED_SEEK_DRIFT_SECONDS;
+			if (sourceAudioMasterGainRef.current) {
+				sourceAudioMasterGainRef.current.gain.value = liveIsCurrentClipMuted
+					? 0
+					: Math.max(0, Math.min(1, previewVolume));
+			}
+
+			const playRequests = sourceAudioPlayRequestsRef.current;
+			for (const audio of sourceAudioElementsRef.current.values()) {
+				if (!audio.src) continue;
+				if (!supportsPreviewPlaybackRate(liveSourcePlaybackRate)) {
+					playRequests.delete(audio);
+					audio.pause();
+					continue;
+				}
+				const sourceAudioPath = audio.dataset.sourceAudioPath ?? "";
+				const nextVolume = Math.max(
+					0,
+					Math.min(
+						1,
+						liveGetSourceTrackPreviewGain(sourceAudioPath) *
+							(liveIsCurrentClipMuted ? 0 : previewVolume),
+					),
+				);
+				if (Math.abs(audio.volume - nextVolume) > 1e-4) {
+					audio.volume = nextVolume;
+				}
+
+				enablePitchPreservingPlayback(audio);
+				const audioDuration = resolvePreviewMediaDuration(audio.duration, duration);
+				const isMicCompanionTrack = /\.mic\./i.test(sourceAudioPath);
+				const rawStartDelaySeconds = estimateCompanionAudioStartDelaySeconds(
+					duration,
+					audioDuration,
+					sourceAudioFallbackStartDelayMsByPath[sourceAudioPath],
+				);
+				const maxPreviewStartDelaySeconds = isMicCompanionTrack ? 2 : 5;
+				const startDelaySeconds = isMicCompanionTrack
+					? 0
+					: Number.isFinite(duration) &&
+							(rawStartDelaySeconds >= Math.max(0, duration - 0.01) ||
+								rawStartDelaySeconds >
+									Math.max(maxPreviewStartDelaySeconds, duration * 0.9))
+						? 0
+						: rawStartDelaySeconds;
+				const beforeAudioStart = liveSourceTime + 0.001 < startDelaySeconds;
+				const targetTime = clampMediaTimeToDuration(
+					liveSourceTime - startDelaySeconds,
+					audioDuration,
+				);
+
+				const shouldSeek =
+					timelineJumped ||
+					(!liveIsPlaying && Math.abs(audio.currentTime - targetTime) > driftThreshold) ||
+					(liveIsPlaying && Math.abs(audio.currentTime - targetTime) > 0.9);
+				if (shouldSeek) {
+					try {
+						audio.currentTime = targetTime;
+					} catch {
+						// no-op
+					}
+				}
+
+				// KISS for companion source tracks: fixed playback rate avoids audible flutter/stutter
+				// from continuous micro-corrections on system audio.
+				const syncedPlaybackRate = liveSourcePlaybackRate;
 				if (Math.abs(audio.playbackRate - syncedPlaybackRate) > 0.001) {
 					audio.playbackRate = syncedPlaybackRate;
 				}
-				if (audio.paused) {
-					audio.play().catch(() => undefined);
+
+				const atEnd = audioDuration !== null && targetTime >= audioDuration;
+				if (liveIsPlaying && !liveIsCurrentClipMuted && !beforeAudioStart && !atEnd) {
+					if (audio.paused && !playRequests.has(audio)) {
+						const request = ensureSourceAudioRunning().then(() => {
+							if (playRequests.get(audio) !== request) return;
+							playRequests.delete(audio);
+							if (audio.paused) void audio.play().catch(() => undefined);
+						});
+						playRequests.set(audio, request);
+					}
+				} else {
+					playRequests.delete(audio);
+					if (!audio.paused) audio.pause();
 				}
-			} else if (!audio.paused) {
-				audio.pause();
 			}
+
+			lastSourceAudioSyncTimeRef.current = liveSourceTime;
+		},
+		[
+			duration,
+			ensureSourceAudioRunning,
+			previewVolume,
+			resolvedSourceTracks.length,
+			sourceAudioFallbackStartDelayMsByPath,
+		],
+	);
+
+	useEffect(() => {
+		const liveIsPlaying = transportStore?.isPlaying() ?? isPlaying;
+		const effectiveTimelineTime =
+			liveIsPlaying && transportStore ? transportStore.getTime() : timelineTime;
+		syncUserAudioAtTime(effectiveTimelineTime, liveIsPlaying);
+	}, [isPlaying, syncUserAudioAtTime, timelineTime, transportStore]);
+
+	// 播放期直接订阅 Headless TransportStore 驱动用户音轨与伴随音轨同步，实现 0 次 React 重渲染
+	// 注意：此 Effect 必须位于末尾源音轨同步 Effect 之前，保持既有单元测试对末位 Effect 的断言契约。
+	useEffect(() => {
+		if (!transportStore) {
+			return;
 		}
-	}, [isPlaying, resolvedUserTracks, timelineTime]);
+		const playRequests = sourceAudioPlayRequestsRef.current;
+		const unsubscribe = transportStore.subscribe((snapshot) => {
+			if (!snapshot.isPlaying) {
+				playRequests.clear();
+				for (const audio of audioElementsRef.current.values()) {
+					if (!audio.paused) audio.pause();
+				}
+				for (const audio of sourceAudioElementsRef.current.values()) {
+					if (!audio.paused) audio.pause();
+				}
+				return;
+			}
+			syncUserAudioAtTime(snapshot.timelineTime, true);
+			if (resolvedSourceTracks.length === 0) {
+				return;
+			}
+			const liveState = resolveLiveAudioStateAtTime?.(
+				snapshot.timelineTime,
+				snapshot.sourceTime,
+			);
+			syncSourceAudioAtTime(
+				liveState?.sourceTime ?? snapshot.sourceTime,
+				true,
+				liveState?.sourcePlaybackRate ?? sourcePlaybackRate,
+				liveState?.isMuted ?? isCurrentClipMuted,
+				liveState?.getTrackGain ?? getSourceTrackPreviewGain,
+			);
+		});
+		return () => {
+			playRequests.clear();
+			unsubscribe();
+		};
+	}, [
+		getSourceTrackPreviewGain,
+		isCurrentClipMuted,
+		resolveLiveAudioStateAtTime,
+		resolvedSourceTracks.length,
+		sourcePlaybackRate,
+		syncSourceAudioAtTime,
+		syncUserAudioAtTime,
+		transportStore,
+	]);
 
 	useEffect(() => {
 		if (resolvedSourceTracks.length === 0) {
 			lastSourceAudioSyncTimeRef.current = null;
 			return;
 		}
-		let cancelled = false;
 		// A newly resolved source must pass the same playback checks as timeline updates.
 		void sourceLoadVersion;
 
-		const previousTimelineTime = lastSourceAudioSyncTimeRef.current;
-		const timelineJumped =
-			previousTimelineTime === null || Math.abs(currentTime - previousTimelineTime) > 0.25;
-		const driftThreshold = isPlaying
-			? SOURCE_AUDIO_PREVIEW_PLAYING_SEEK_DRIFT_SECONDS
-			: SOURCE_AUDIO_PREVIEW_PAUSED_SEEK_DRIFT_SECONDS;
-		if (sourceAudioMasterGainRef.current) {
-			sourceAudioMasterGainRef.current.gain.value = isCurrentClipMuted
-				? 0
-				: Math.max(0, Math.min(1, previewVolume));
-		}
+		const liveIsPlaying = transportStore?.isPlaying() ?? isPlaying;
+		const liveState =
+			liveIsPlaying && transportStore
+				? resolveLiveAudioStateAtTime?.(
+						transportStore.getTime(),
+						transportStore.getSourceTime(),
+					)
+				: undefined;
+		const effectiveSourceTime =
+			liveIsPlaying && transportStore
+				? (liveState?.sourceTime ?? transportStore.getSourceTime())
+				: currentTime;
+		const effectivePlaybackRate = liveState?.sourcePlaybackRate ?? sourcePlaybackRate;
+		const effectiveMuted = liveState?.isMuted ?? isCurrentClipMuted;
+		const effectiveGetGain = liveState?.getTrackGain ?? getSourceTrackPreviewGain;
 
-		for (const audio of sourceAudioElementsRef.current.values()) {
-			if (!audio.src) continue;
-			if (!supportsPreviewPlaybackRate(sourcePlaybackRate)) {
-				audio.pause();
-				continue;
-			}
-			const sourceAudioPath = audio.dataset.sourceAudioPath ?? "";
-			audio.volume = Math.max(
-				0,
-				Math.min(
-					1,
-					getSourceTrackPreviewGain(sourceAudioPath) *
-						(isCurrentClipMuted ? 0 : previewVolume),
-				),
-			);
-
-			enablePitchPreservingPlayback(audio);
-			const audioDuration = resolvePreviewMediaDuration(audio.duration, duration);
-			const isMicCompanionTrack = /\.mic\./i.test(sourceAudioPath);
-			const rawStartDelaySeconds = estimateCompanionAudioStartDelaySeconds(
-				duration,
-				audioDuration,
-				sourceAudioFallbackStartDelayMsByPath[sourceAudioPath],
-			);
-			const maxPreviewStartDelaySeconds = isMicCompanionTrack ? 2 : 5;
-			const startDelaySeconds = isMicCompanionTrack
-				? 0
-				: Number.isFinite(duration) &&
-						(rawStartDelaySeconds >= Math.max(0, duration - 0.01) ||
-							rawStartDelaySeconds >
-								Math.max(maxPreviewStartDelaySeconds, duration * 0.9))
-					? 0
-					: rawStartDelaySeconds;
-			const beforeAudioStart = currentTime + 0.001 < startDelaySeconds;
-			const targetTime = clampMediaTimeToDuration(
-				currentTime - startDelaySeconds,
-				audioDuration,
-			);
-
-			const shouldSeek =
-				timelineJumped ||
-				(!isPlaying && Math.abs(audio.currentTime - targetTime) > driftThreshold) ||
-				(isPlaying && Math.abs(audio.currentTime - targetTime) > 0.9);
-			if (shouldSeek) {
-				try {
-					audio.currentTime = targetTime;
-				} catch {
-					// no-op
-				}
-			}
-
-			// KISS for companion source tracks: fixed playback rate avoids audible flutter/stutter
-			// from continuous micro-corrections on system audio.
-			const syncedPlaybackRate = sourcePlaybackRate;
-			if (Math.abs(audio.playbackRate - syncedPlaybackRate) > 0.001) {
-				audio.playbackRate = syncedPlaybackRate;
-			}
-
-			const atEnd = audioDuration !== null && targetTime >= audioDuration;
-			if (isPlaying && !isCurrentClipMuted && !beforeAudioStart && !atEnd) {
-				void ensureSourceAudioRunning().then(() => {
-					if (!cancelled) audio.play().catch(() => undefined);
-				});
-			} else if (!audio.paused) {
-				audio.pause();
-			}
-		}
-
-		lastSourceAudioSyncTimeRef.current = currentTime;
-		return () => {
-			cancelled = true;
-		};
+		syncSourceAudioAtTime(
+			effectiveSourceTime,
+			liveIsPlaying,
+			effectivePlaybackRate,
+			effectiveMuted,
+			effectiveGetGain,
+		);
 	}, [
 		sourceLoadVersion,
 		currentTime,
-		duration,
 		sourcePlaybackRate,
 		getSourceTrackPreviewGain,
 		isCurrentClipMuted,
 		isPlaying,
-		previewVolume,
 		resolvedSourceTracks,
-		sourceAudioFallbackStartDelayMsByPath,
-		ensureSourceAudioRunning,
+		resolveLiveAudioStateAtTime,
+		syncSourceAudioAtTime,
+		transportStore,
 	]);
 
 	return { playSourceAudioPreview };

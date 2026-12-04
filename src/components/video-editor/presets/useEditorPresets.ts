@@ -38,9 +38,18 @@ export function useEditorPresets({
 	presetNameDraft,
 	setPresetNameDraft,
 }: UseEditorPresetsParams) {
+	const presetSignatures = useMemo(() => {
+		const signatures = new Map<string, string>();
+		for (const preset of editorPresets) {
+			signatures.set(preset.id, serializeEditorPresetSnapshot(preset.snapshot));
+		}
+		return signatures;
+	}, [editorPresets]);
+	// 性能优化：无已保存预设且弹窗关闭时短路，避免播放期 60-120Hz 每帧执行 4 次 750 行项目规范化 + JSON.stringify
+	const shouldTrackPresetSignature = editorPresets.length > 0 || presetPopoverOpen;
 	const currentSignature = useMemo(
-		() => serializeEditorPresetSnapshot(currentSnapshot),
-		[currentSnapshot],
+		() => (shouldTrackPresetSignature ? serializeEditorPresetSnapshot(currentSnapshot) : ""),
+		[currentSnapshot, shouldTrackPresetSignature],
 	);
 	const currentEditorPreset = useMemo(
 		() => editorPresets.find((preset) => preset.id === activePresetId) ?? null,
@@ -48,20 +57,31 @@ export function useEditorPresets({
 	);
 
 	useEffect(() => {
+		if (!shouldTrackPresetSignature) {
+			if (activePresetId !== null) setActivePresetId(null);
+			return;
+		}
 		if (
 			currentEditorPreset &&
-			serializeEditorPresetSnapshot(currentEditorPreset.snapshot) === currentSignature
+			presetSignatures.get(currentEditorPreset.id) === currentSignature
 		) {
 			return;
 		}
 
 		const matchingPreset =
-			editorPresets.find(
-				(preset) => serializeEditorPresetSnapshot(preset.snapshot) === currentSignature,
-			) ?? null;
+			editorPresets.find((preset) => presetSignatures.get(preset.id) === currentSignature) ??
+			null;
 		const nextActiveId = matchingPreset?.id ?? null;
 		if (nextActiveId !== activePresetId) setActivePresetId(nextActiveId);
-	}, [activePresetId, currentEditorPreset, currentSignature, editorPresets, setActivePresetId]);
+	}, [
+		activePresetId,
+		currentEditorPreset,
+		currentSignature,
+		editorPresets,
+		presetSignatures,
+		setActivePresetId,
+		shouldTrackPresetSignature,
+	]);
 
 	useEffect(() => {
 		if (!presetPopoverOpen) setPresetNameDraft("");

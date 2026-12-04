@@ -12,11 +12,19 @@ export function isCloudWebsiteSession(partition: Session) {
 	return websiteSessions.has(partition);
 }
 
+function isAllowedCloudWebsiteUrl(rawUrl: string): boolean {
+	if (rawUrl === "about:blank") return true;
+	try {
+		const parsed = new URL(rawUrl);
+		return parsed.protocol === "https:" || parsed.protocol === "blob:";
+	} catch {
+		return false;
+	}
+}
+
 export function configureCloudWebsite(contents: WebContents) {
 	contents.setWindowOpenHandler(({ url }) => {
-		const protocol = new URL(url).protocol;
-		if (protocol !== "https:" && protocol !== "blob:" && url !== "about:blank")
-			return { action: "deny" };
+		if (!isAllowedCloudWebsiteUrl(url)) return { action: "deny" };
 		// Keep window.opener and the account's cookies for popup login callbacks.
 		return {
 			action: "allow",
@@ -31,5 +39,13 @@ export function configureCloudWebsite(contents: WebContents) {
 			},
 		};
 	});
+	// 安全加固：阻止网盘网页顶级导航或重定向到 file:// 或本地 loopback 端口
+	const blockUnsafeNavigation = (event: Electron.Event, targetUrl: string) => {
+		if (!isAllowedCloudWebsiteUrl(targetUrl)) {
+			event.preventDefault();
+		}
+	};
+	contents.on("will-navigate", blockUnsafeNavigation);
+	contents.on("will-redirect", blockUnsafeNavigation);
 	contents.on("did-create-window", (child) => configureCloudWebsite(child.webContents));
 }

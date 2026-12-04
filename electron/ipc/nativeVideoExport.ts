@@ -261,15 +261,26 @@ export function createNativeSquircleMaskPgmBuffer(
 		[0.75, 0.75],
 	] as const;
 
-	for (let y = 0; y < safeHeight; y += 1) {
-		for (let x = 0; x < safeWidth; x += 1) {
+	// 性能优化：仅计算左上角单个圆角区域（面积不足全图 2%）并四向镜像，跳过 98% 已预填为 255 的中心像素，
+	// 4K 分辨率下将计算量从 3840x2160 降至约 64x64，消除 Electron 主进程数秒卡顿且输出逐字节一致
+	const cornerSpan = Math.min(Math.ceil(clampedRadius) + 2, Math.ceil(Math.min(safeWidth, safeHeight) / 2));
+	for (let y = 0; y < cornerSpan; y += 1) {
+		const mirrorY = safeHeight - 1 - y;
+		const topRowOffset = y * safeWidth;
+		const bottomRowOffset = mirrorY * safeWidth;
+		for (let x = 0; x < cornerSpan; x += 1) {
 			let coveredSamples = 0;
 			for (const [sampleX, sampleY] of samples) {
 				if (isPointInsidePolygon(x + sampleX, y + sampleY, points)) {
 					coveredSamples += 1;
 				}
 			}
-			pixels[y * safeWidth + x] = Math.round((coveredSamples / samples.length) * 255);
+			const alpha = Math.round((coveredSamples / samples.length) * 255);
+			const mirrorX = safeWidth - 1 - x;
+			pixels[topRowOffset + x] = alpha;
+			pixels[topRowOffset + mirrorX] = alpha;
+			pixels[bottomRowOffset + x] = alpha;
+			pixels[bottomRowOffset + mirrorX] = alpha;
 		}
 	}
 

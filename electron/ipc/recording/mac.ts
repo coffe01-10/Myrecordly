@@ -119,8 +119,25 @@ export function waitForNativeCaptureCommand(
 	});
 }
 
+const MAC_NATIVE_CAPTURE_STOP_TIMEOUT_MS = 45_000;
+
 export function waitForNativeCaptureStop(process: ChildProcessWithoutNullStreams) {
 	return new Promise<string>((resolve, reject) => {
+		const timer = setTimeout(() => {
+			cleanup();
+			try {
+				process.kill("SIGKILL");
+			} catch {
+				// 忽略进程已退出的清理错误
+			}
+			reject(
+				new Error(
+					nativeCaptureOutputBuffer.trim() ||
+						`Timed out waiting for macOS native capture helper to stop after ${MAC_NATIVE_CAPTURE_STOP_TIMEOUT_MS}ms`,
+				),
+			);
+		}, MAC_NATIVE_CAPTURE_STOP_TIMEOUT_MS);
+
 		const onClose = (code: number | null) => {
 			cleanup();
 			const match = nativeCaptureOutputBuffer.match(/Recording stopped\. Output path: (.+)/);
@@ -146,6 +163,7 @@ export function waitForNativeCaptureStop(process: ChildProcessWithoutNullStreams
 		};
 
 		const cleanup = () => {
+			clearTimeout(timer);
 			process.off("close", onClose);
 			process.off("error", onError);
 		};

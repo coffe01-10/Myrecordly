@@ -398,9 +398,39 @@ async function resolveExistingPath(...candidates: Array<string | null | undefine
 	return null;
 }
 
+const MAX_CAPTURE_LOG_BUFFER_CHARS = 65_536;
+
+function appendCappedCaptureLog(current: string, chunk: string): string {
+	const next = current + chunk;
+	return next.length > MAX_CAPTURE_LOG_BUFFER_CHARS
+		? next.slice(-MAX_CAPTURE_LOG_BUFFER_CHARS)
+		: next;
+}
+
+const activeBrowserRecordings = new Map<
+	string,
+	{
+		owner: number;
+		stream: ReturnType<typeof openBrowserRecording>;
+		release: () => void;
+	}
+>();
+
+export async function cleanupActiveBrowserRecordings(): Promise<void> {
+	const entries = Array.from(activeBrowserRecordings.values());
+	activeBrowserRecordings.clear();
+	await Promise.allSettled(
+		entries.map(async (entry) => {
+			entry.release();
+			await entry.stream.discard();
+		}),
+	);
+}
+
 export function registerRecordingHandlers(
 	onRecordingStateChange?: (recording: boolean, sourceName: string) => void,
 ) {
+	let stopNativeRecordingInFlight: Promise<unknown> | null = null;
 	ipcMain.handle(
 		"start-native-screen-recording",
 		async (_, source: SelectedSource, options?: NativeMacRecordingOptions) => {
@@ -582,12 +612,12 @@ export function registerRecordingHandlers(
 
 					wcProc.stdout.on("data", (chunk: Buffer) => {
 						const msg = chunk.toString();
-						captureOutput += msg;
+						captureOutput = appendCappedCaptureLog(captureOutput, msg);
 						setWindowsCaptureOutputBuffer(captureOutput);
 					});
 					wcProc.stderr.on("data", (chunk: Buffer) => {
 						const msg = chunk.toString();
-						captureOutput += msg;
+						captureOutput = appendCappedCaptureLog(captureOutput, msg);
 						setWindowsCaptureOutputBuffer(captureOutput);
 					});
 
@@ -816,10 +846,14 @@ export function registerRecordingHandlers(
 				attachNativeCaptureLifecycle(captProc);
 
 				captProc.stdout.on("data", (chunk: Buffer) => {
-					setNativeCaptureOutputBuffer(nativeCaptureOutputBuffer + chunk.toString());
+					setNativeCaptureOutputBuffer(
+						appendCappedCaptureLog(nativeCaptureOutputBuffer, chunk.toString()),
+					);
 				});
 				captProc.stderr.on("data", (chunk: Buffer) => {
-					setNativeCaptureOutputBuffer(nativeCaptureOutputBuffer + chunk.toString());
+					setNativeCaptureOutputBuffer(
+						appendCappedCaptureLog(nativeCaptureOutputBuffer, chunk.toString()),
+					);
 				});
 
 				await waitForNativeCaptureStart(captProc);
@@ -986,6 +1020,11 @@ export function registerRecordingHandlers(
 	);
 
 	ipcMain.handle("stop-native-screen-recording", async () => {
+		// 并发防重入锁：防止双击或生命周期重叠触发两次停止，进而误删刚落盘的最终视频
+		if (stopNativeRecordingInFlight) {
+			return stopNativeRecordingInFlight;
+		}
+		const runStop = (async () => {
 		const start = Date.now();
 		console.log("[PERF:MAIN] Handler: stop-native-screen-recording: STARTED");
 		try {
@@ -1346,6 +1385,15 @@ export function registerRecordingHandlers(
 			console.log(
 				`[PERF:MAIN] Handler: stop-native-screen-recording: COMPLETED in ${Date.now() - start}ms`,
 			);
+		}
+		})();
+		stopNativeRecordingInFlight = runStop;
+		try {
+			return await runStop;
+		} finally {
+			if (stopNativeRecordingInFlight === runStop) {
+				stopNativeRecordingInFlight = null;
+			}
 		}
 	});
 
@@ -1929,14 +1977,6 @@ export function registerRecordingHandlers(
 		},
 	);
 
-	const browserRecordings = new Map<
-		string,
-		{
-			owner: number;
-			stream: ReturnType<typeof openBrowserRecording>;
-			release: () => void;
-		}
-	>();
 	ipcMain.handle("begin-browser-recording", async ({ sender }, fileName: string) => {
 		const destination = resolveRecordedVideoStoragePath(await getRecordingsDir(), fileName);
 		if (sender.isDestroyed()) throw new Error("Recording window closed");
@@ -1949,24 +1989,24 @@ export function registerRecordingHandlers(
 		const release = () => {
 			sender.removeListener("destroyed", abandoned);
 			sender.removeListener("render-process-gone", abandoned);
-			browserRecordings.delete(id);
+			activeBrowserRecordings.delete(id);
 		};
 		sender.once("destroyed", abandoned);
 		sender.once("render-process-gone", abandoned);
-		browserRecordings.set(id, { owner: sender.id, stream, release });
+		activeBrowserRecordings.set(id, { owner: sender.id, stream, release });
 		return id;
 	});
 	ipcMain.handle(
 		"append-browser-recording",
 		async ({ sender }, id: string, data: ArrayBuffer) => {
-			const recording = browserRecordings.get(id);
+			const recording = activeBrowserRecordings.get(id);
 			if (!recording || recording.owner !== sender.id)
 				throw new Error("Recording is no longer open");
 			await recording.stream.append(data);
 		},
 	);
 	ipcMain.handle("end-browser-recording", async ({ sender }, id: string, discard: boolean) => {
-		const recording = browserRecordings.get(id);
+		const recording = activeBrowserRecordings.get(id);
 		if (!recording || recording.owner !== sender.id)
 			throw new Error("Recording is no longer open");
 		recording.release();

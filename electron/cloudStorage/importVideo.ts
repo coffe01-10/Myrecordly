@@ -19,9 +19,10 @@ export async function importCloudVideo(
 	const root = await getRecordingsDir();
 	const parsed = path.parse(path.basename(name));
 	let stem =
-		parsed.name
-			.replace(/[.-]webcam(?=[.-]|$)/gi, " webcam")
-			.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
+		Array.from(parsed.name.replace(/[.-]webcam(?=[.-]|$)/gi, " webcam"), (ch) =>
+			ch.charCodeAt(0) <= 0x1f || /[<>:"/\\|?*]/.test(ch) ? "_" : ch,
+		)
+			.join("")
 			.replace(/[. ]+$/, "") || "video";
 	// Cloud filenames may be legal on the provider but reserved devices on Windows.
 	if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem)) stem = `_${stem}`;

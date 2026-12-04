@@ -42,6 +42,7 @@ export function ConnectedCloudFiles({
 	});
 	const blocked = Boolean(busy) || importer.busy;
 	useEffect(() => {
+		void refresh;
 		let active = true;
 		setBusy("list");
 		setError(undefined);

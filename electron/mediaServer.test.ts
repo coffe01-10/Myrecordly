@@ -69,6 +69,26 @@ describe("media server path policy", () => {
 
 		expect(isAllowedMediaPath(missingPath)).toBe(false);
 	});
+
+	it("blocks sensitive credential and session files inside userData even under allowed prefixes", async () => {
+		const { isAllowedLocalReadPath } = await import("./ipc/project/manager");
+		const secretFiles = [
+			path.join(userDataPath, "google-oauth-desktop.json"),
+			path.join(userDataPath, "google-session.bin"),
+			path.join(userDataPath, "automation.json"),
+			path.join(userDataPath, "cloud-storage", "accounts.conf"),
+			path.join(userDataPath, "cloud-storage", "key.bin"),
+		];
+		for (const secretPath of secretFiles) {
+			expect(isAllowedLocalReadPath(secretPath)).toBe(false);
+		}
+	});
+
+	it("attaches a per-session authentication token to generated media URLs", async () => {
+		const { buildMediaUrl } = await import("./mediaServer");
+		const url = new URL(buildMediaUrl("http://127.0.0.1:4321", path.join(tempRoot, "clip.mp4")));
+		expect(url.searchParams.get("token")).toMatch(/^[a-f0-9]{48}$/);
+	});
 });
 
 describe("resolveHttpByteRange", () => {

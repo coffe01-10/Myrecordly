@@ -70,10 +70,13 @@ function AudioWaveformComponent({
 
 			if (width === 0 || height === 0) return;
 
-			canvas.width = width;
-			canvas.height = height;
-
-			ctx.clearRect(0, 0, width, height);
+			// 仅在物理像素尺寸真实变更时重置画布尺寸，避免每次缩放/滚动销毁重分配后备缓冲
+			if (canvas.width !== width || canvas.height !== height) {
+				canvas.width = width;
+				canvas.height = height;
+			} else {
+				ctx.clearRect(0, 0, width, height);
+			}
 
 			const { peaks: peakData, durationMs } = peaks;
 			if (durationMs <= 0 || peakData.length === 0) return;

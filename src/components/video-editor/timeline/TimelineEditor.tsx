@@ -32,6 +32,8 @@ import {
 	buildTimelineSourceAudioTracks,
 } from "./sourceAudioTracks";
 
+const EMPTY_HIDDEN_ITEM_IDS: string[] = [];
+
 export interface TimelineEditorProps {
 	videoDuration: number;
 	currentTime: number;
@@ -404,6 +406,15 @@ const TimelineEditor = forwardRef<TimelineEditorHandle, TimelineEditorProps>(
 			isTimelineFocusedRef,
 		});
 
+		// 稳定化隐藏 ID 列表引用，避免播放期间每帧 new Array 击穿 memo(TimelineCanvasRows)
+		const liveHiddenItemIds = useMemo(
+			() =>
+				liveZoomPreview.hiddenZoomIds.size === 0
+					? EMPTY_HIDDEN_ITEM_IDS
+					: Array.from(liveZoomPreview.hiddenZoomIds),
+			[liveZoomPreview.hiddenZoomIds],
+		);
+
 		if (!videoDuration || videoDuration === 0) {
 			return (
 				<div className="flex-1 flex flex-col items-center justify-center rounded-lg bg-editor-surface gap-3">
@@ -515,7 +526,7 @@ const TimelineEditor = forwardRef<TimelineEditorHandle, TimelineEditorProps>(
 							getSourceAudioTrackSettingsForClip={getSourceAudioTrackSettingsForClip}
 							showSourceAudioTrack={showSourceAudioTrack}
 							liveSpanPreviewById={liveZoomPreview.previewSpans}
-							liveHiddenItemIds={Array.from(liveZoomPreview.hiddenZoomIds)}
+							liveHiddenItemIds={liveHiddenItemIds}
 							isDragging={isDragging}
 							isLoading={isLoading}
 						/>

@@ -152,6 +152,11 @@ export async function handleVTT(request, env, shareCode) {
 
 // --- Share Data (JSON endpoint for SPA) ---
 
+function parseUtcDate(value) {
+  if (typeof value !== 'string' || !value) return new Date(Number.NaN);
+  return new Date(/(Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : `${value}Z`);
+}
+
 export async function handleShareData(request, env, shareCode) {
   const video = await env.DB.prepare(
     "SELECT * FROM videos WHERE share_code = ? AND upload_completed = 1"
@@ -159,7 +164,8 @@ export async function handleShareData(request, env, shareCode) {
 
   if (!video) return jsonResponse({ expired: true }, 404);
 
-  const isExpired = new Date(video.expires_at + 'Z') < new Date();
+  const expiresAt = parseUtcDate(video.expires_at);
+  const isExpired = Number.isNaN(expiresAt.getTime()) || expiresAt < new Date();
   if (isExpired) return jsonResponse({ expired: true }, 404);
 
   if (video.password_hash) {
@@ -214,7 +220,8 @@ export async function handleOGPage(request, env, shareCode) {
 
   if (!video) return new Response('Not found', { status: 404 });
 
-  const isExpired = new Date(video.expires_at + 'Z') < new Date();
+  const expiresAt = parseUtcDate(video.expires_at);
+  const isExpired = Number.isNaN(expiresAt.getTime()) || expiresAt < new Date();
   if (isExpired) return new Response('Not found', { status: 404 });
 
   const baseUrl = new URL(request.url).origin;

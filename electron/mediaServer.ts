@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -7,6 +8,54 @@ import { getMediaContentType } from "./mediaTypes";
 
 let mediaServerBaseUrl: string | null = null;
 let mediaServerStartPromise: Promise<string> | null = null;
+// 每次进程启动生成随机会话令牌，阻止本机其他浏览器页面跨域枚举拉取媒体文件
+const mediaServerToken = randomBytes(24).toString("hex");
+const mediaServerTokenBuffer = Buffer.from(mediaServerToken, "utf8");
+
+function isValidMediaServerToken(candidate: string | null): boolean {
+	if (!candidate) return false;
+	const candidateBuffer = Buffer.from(candidate, "utf8");
+	if (candidateBuffer.length !== mediaServerTokenBuffer.length) return false;
+	return timingSafeEqual(candidateBuffer, mediaServerTokenBuffer);
+}
+
+function resolveAllowedCorsOrigin(originHeader: string | undefined): string | null {
+	if (!originHeader || originHeader === "null") return null;
+	if (originHeader.startsWith("file://")) return originHeader;
+	try {
+		const parsed = new URL(originHeader);
+		if (
+			(parsed.protocol === "http:" || parsed.protocol === "https:") &&
+			(parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost")
+		) {
+			return originHeader;
+		}
+	} catch {
+		return null;
+	}
+	return null;
+}
+
+function pipeFileStreamWithCleanup(
+	stream: ReturnType<typeof createReadStream>,
+	request: IncomingMessage,
+	response: ServerResponse,
+) {
+	const destroyStream = () => {
+		if (!stream.destroyed) {
+			stream.destroy();
+		}
+	};
+	request.once("aborted", destroyStream);
+	response.once("close", destroyStream);
+	stream.pipe(response);
+	stream.on("error", () => {
+		if (!response.headersSent) {
+			response.writeHead(500, { "Content-Type": "text/plain" });
+		}
+		response.end();
+	});
+}
 
 export function resolveHttpByteRange(
 	rangeHeader: string,
@@ -82,6 +131,12 @@ async function handleMediaRequest(
 			return;
 		}
 
+		if (request.method !== "OPTIONS" && !isValidMediaServerToken(url.searchParams.get("token"))) {
+			response.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+			response.end("Forbidden");
+			return;
+		}
+
 		const resolvedPath = await resolveRealPath(rawPath);
 		if (!resolvedPath || !isAllowedMediaPath(resolvedPath)) {
 			console.warn(`[media-server] Blocked access to unapproved path: ${rawPath}`);
@@ -101,8 +156,14 @@ async function handleMediaRequest(
 		const fileSize = stat.size;
 		const rangeHeader = request.headers.range;
 
-		const corsHeaders = {
-			"Access-Control-Allow-Origin": "*",
+		const allowedOrigin = resolveAllowedCorsOrigin(request.headers.origin);
+		const corsHeaders: Record<string, string> = {
+			...(allowedOrigin
+				? {
+						"Access-Control-Allow-Origin": allowedOrigin,
+						Vary: "Origin",
+					}
+				: {}),
 			"Access-Control-Allow-Credentials": "false",
 			"Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
 		};
@@ -149,13 +210,7 @@ async function handleMediaRequest(
 			}
 
 			const stream = createReadStream(resolvedPath, { start, end });
-			stream.pipe(response);
-			stream.on("error", () => {
-				if (!response.headersSent) {
-					response.writeHead(500, { "Content-Type": "text/plain" });
-				}
-				response.end();
-			});
+			pipeFileStreamWithCleanup(stream, request, response);
 		} else {
 			response.writeHead(200, {
 				...corsHeaders,
@@ -171,13 +226,7 @@ async function handleMediaRequest(
 			}
 
 			const stream = createReadStream(resolvedPath);
-			stream.pipe(response);
-			stream.on("error", () => {
-				if (!response.headersSent) {
-					response.writeHead(500, { "Content-Type": "text/plain" });
-				}
-				response.end();
-			});
+			pipeFileStreamWithCleanup(stream, request, response);
 		}
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -233,5 +282,5 @@ export async function ensureMediaServer(): Promise<string> {
 
 export function buildMediaUrl(baseUrl: string, filePath: string): string {
 	const resolved = path.resolve(filePath);
-	return `${baseUrl}/video?path=${encodeURIComponent(resolved)}`;
+	return `${baseUrl}/video?path=${encodeURIComponent(resolved)}&token=${mediaServerToken}`;
 }

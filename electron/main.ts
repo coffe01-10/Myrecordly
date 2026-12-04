@@ -27,10 +27,11 @@ import { showCursor } from "./cursorHider";
 import { getGpuSwitches } from "./gpuSwitches";
 import { initializeMainLocale, setMainLocale, t } from "./i18n";
 import {
+	cleanupActiveBrowserRecordings,
 	cleanupAllExportStreams,
 	cleanupNativeVideoExportSessions,
 	getSelectedSourceId,
-	killWindowsCaptureProcess,
+	killAllNativeCaptureProcesses,
 	registerIpcHandlers,
 } from "./ipc/handlers";
 import { ensureMediaServer } from "./mediaServer";
@@ -917,7 +918,8 @@ app.on("before-quit", () => {
 	void clearRecordingTrashUndo().catch((error) =>
 		console.warn("Could not clear recording undo cache", error),
 	);
-	killWindowsCaptureProcess();
+	killAllNativeCaptureProcesses();
+	void cleanupActiveBrowserRecordings();
 	showCursor();
 	cleanupNativeVideoExportSessions();
 	void cleanupAllExportStreams();

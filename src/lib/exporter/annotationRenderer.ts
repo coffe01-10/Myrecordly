@@ -3,9 +3,18 @@ import {
 	type ArrowDirection,
 	BLUR_ANNOTATION_STRENGTH,
 } from "@/components/video-editor/types";
+import {
+	createExportCanvas,
+	type Export2DCanvas,
+	type Export2DContext,
+	type ExportImageSource,
+	getExport2DContext,
+	getExportImageDimensions,
+	loadExportImageSource,
+} from "./exportCanvasUtils";
 
 export interface AnnotationRenderAssets {
-	imageCache: Map<string, HTMLImageElement>;
+	imageCache: Map<string, ExportImageSource>;
 }
 
 interface AnnotationSceneTransform {
@@ -37,13 +46,13 @@ function transformAnnotationRect(
 	};
 }
 
-const annotationImagePromiseCache = new Map<string, Promise<HTMLImageElement | null>>();
+const annotationImagePromiseCache = new Map<string, Promise<ExportImageSource | null>>();
 
-let blurBufferCanvas: HTMLCanvasElement | null = null;
-function getBlurBufferCanvas(): HTMLCanvasElement | null {
-	if (typeof document === "undefined") return null;
+let blurBufferCanvas: Export2DCanvas | null = null;
+function getBlurBufferCanvas(): Export2DCanvas | null {
+	if (typeof document === "undefined" && typeof OffscreenCanvas === "undefined") return null;
 	if (!blurBufferCanvas) {
-		blurBufferCanvas = document.createElement("canvas");
+		blurBufferCanvas = createExportCanvas(1, 1);
 	}
 	return blurBufferCanvas;
 }
@@ -57,20 +66,15 @@ function getAnnotationImageContent(annotation: AnnotationRegion): string | null 
 	return source;
 }
 
-function loadAnnotationImage(source: string): Promise<HTMLImageElement | null> {
+function loadAnnotationImage(source: string): Promise<ExportImageSource | null> {
 	const cachedPromise = annotationImagePromiseCache.get(source);
 	if (cachedPromise) {
 		return cachedPromise;
 	}
 
-	const loadPromise = new Promise<HTMLImageElement | null>((resolve) => {
-		const img = new Image();
-		img.onload = () => resolve(img);
-		img.onerror = () => {
-			console.error("[AnnotationRenderer] Failed to load image annotation");
-			resolve(null);
-		};
-		img.src = source;
+	const loadPromise = loadExportImageSource(source).catch(() => {
+		console.error("[AnnotationRenderer] Failed to load image annotation");
+		return null;
 	});
 
 	annotationImagePromiseCache.set(source, loadPromise);
@@ -79,18 +83,26 @@ function loadAnnotationImage(source: string): Promise<HTMLImageElement | null> {
 
 export async function preloadAnnotationAssets(
 	annotations: AnnotationRegion[] = [],
+	preloadedBitmaps?: Record<string, ImageBitmap>,
 ): Promise<AnnotationRenderAssets> {
+	const imageCache = new Map<string, ExportImageSource>();
+	if (preloadedBitmaps) {
+		for (const [source, bitmap] of Object.entries(preloadedBitmaps)) {
+			imageCache.set(source, bitmap);
+		}
+	}
+
 	const uniqueSources = [
 		...new Set(
 			annotations
 				.filter((annotation) => annotation.type === "image")
 				.map((annotation) => getAnnotationImageContent(annotation))
-				.filter((source): source is string => !!source),
+				.filter((source): source is string => !!source && !imageCache.has(source)),
 		),
 	];
 
 	if (uniqueSources.length === 0) {
-		return { imageCache: new Map() };
+		return { imageCache };
 	}
 
 	const loadedSources = await Promise.all(
@@ -100,11 +112,13 @@ export async function preloadAnnotationAssets(
 		}),
 	);
 
-	return {
-		imageCache: new Map(
-			loadedSources.filter((entry): entry is readonly [string, HTMLImageElement] => !!entry),
-		),
-	};
+	for (const entry of loadedSources) {
+		if (entry) {
+			imageCache.set(entry[0], entry[1]);
+		}
+	}
+
+	return { imageCache };
 }
 
 const ARROW_PATHS: Record<ArrowDirection, string[]> = {
@@ -143,7 +157,7 @@ function parseSvgPath(
 }
 
 function renderArrow(
-	ctx: CanvasRenderingContext2D,
+	ctx: Export2DContext,
 	direction: ArrowDirection,
 	color: string,
 	strokeWidth: number,
@@ -200,7 +214,7 @@ function renderArrow(
 }
 
 function renderText(
-	ctx: CanvasRenderingContext2D,
+	ctx: Export2DContext,
 	annotation: AnnotationRegion,
 	x: number,
 	y: number,
@@ -318,7 +332,7 @@ function renderText(
 }
 
 async function renderImage(
-	ctx: CanvasRenderingContext2D,
+	ctx: Export2DContext,
 	annotation: AnnotationRegion,
 	x: number,
 	y: number,
@@ -336,7 +350,8 @@ async function renderImage(
 		return;
 	}
 
-	const imgAspect = img.width / img.height;
+	const { width: imgWidth, height: imgHeight } = getExportImageDimensions(img);
+	const imgAspect = imgWidth / Math.max(1, imgHeight);
 	const boxAspect = width / height;
 
 	let drawWidth = width;
@@ -356,7 +371,7 @@ async function renderImage(
 }
 
 export async function renderAnnotations(
-	ctx: CanvasRenderingContext2D,
+	ctx: Export2DContext,
 	annotations: AnnotationRegion[],
 	canvasWidth: number,
 	canvasHeight: number,
@@ -467,20 +482,15 @@ export async function renderAnnotationToCanvas(
 	height: number,
 	scaleFactor: number = 1.0,
 	assets?: AnnotationRenderAssets,
-): Promise<HTMLCanvasElement | null> {
+): Promise<Export2DCanvas | null> {
 	const canvasWidth = Math.max(1, Math.ceil(width));
 	const canvasHeight = Math.max(1, Math.ceil(height));
-	const canvas = document.createElement("canvas");
-	canvas.width = canvasWidth;
-	canvas.height = canvasHeight;
+	const canvas = createExportCanvas(canvasWidth, canvasHeight);
 
-	const ctx = canvas.getContext("2d");
+	const ctx = getExport2DContext(canvas);
 	if (!ctx) {
 		return null;
 	}
-
-	ctx.imageSmoothingEnabled = true;
-	ctx.imageSmoothingQuality = "high";
 
 	switch (annotation.type) {
 		case "text":

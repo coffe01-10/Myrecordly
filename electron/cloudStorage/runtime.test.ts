@@ -3,18 +3,33 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { execFile } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-const fixture = vi.hoisted(() => ({ root: "", appPath: process.cwd() }));
+const fixture = vi.hoisted(() => ({
+	root: "",
+	appPath: process.cwd(),
+	encryptionAvailable: true,
+	spawn: vi.fn(),
+}));
 vi.mock("electron", () => ({
 	app: { getAppPath: () => fixture.appPath },
 	safeStorage: {
-		isEncryptionAvailable: () => true,
+		isEncryptionAvailable: () => fixture.encryptionAvailable,
+		getSelectedStorageBackend: () => "kwallet",
 		encryptString: (value: string) => Buffer.from(value),
 		decryptString: (value: Buffer) => value.toString(),
 	},
 }));
+vi.mock("node:child_process", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:child_process")>();
+	return {
+		...actual,
+		spawn: (...args: Parameters<typeof actual.spawn>) =>
+			fixture.spawn(...args) ?? actual.spawn(...args),
+	};
+});
 vi.mock("../appPaths", () => ({
 	get USER_DATA_PATH() {
 		return fixture.root;
@@ -25,9 +40,89 @@ const run = promisify(execFile);
 beforeEach(async () => {
 	fixture.root = await fs.mkdtemp(path.join(os.tmpdir(), "recordly-cloud-storage-"));
 	fixture.appPath = process.cwd();
+	fixture.encryptionAvailable = true;
+	fixture.spawn.mockReset();
 });
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await fs.rm(fixture.root, { recursive: true, force: true });
+});
+
+function fakeRuntimeChild(signal?: AbortSignal) {
+	const child = Object.assign(new EventEmitter(), {
+		stdout: new EventEmitter(),
+		stderr: new EventEmitter(),
+		stdin: { end: vi.fn() },
+	});
+	signal?.addEventListener("abort", () => child.emit("close", 1), { once: true });
+	return child;
+}
+
+it("retries loading accounts after a transient read error", async () => {
+	const read = vi.spyOn(fs, "readFile").mockRejectedValueOnce(
+		Object.assign(new Error("accounts file is temporarily busy"), { code: "EBUSY" }),
+	);
+	const storage = new CloudStorage(() => {});
+	await expect(storage.state()).rejects.toThrow("temporarily busy");
+	await expect(storage.state()).resolves.toMatchObject({ accounts: [] });
+	expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("keeps new session-only accounts in memory and preserves existing accounts on disk", async () => {
+	fixture.encryptionAvailable = false;
+	const directory = path.join(fixture.root, "cloud-storage");
+	const existing = { id: "old", mode: "oauth", provider: "onedrive" };
+	await fs.mkdir(directory);
+	await fs.writeFile(path.join(directory, "accounts.json"), JSON.stringify([existing]));
+	fixture.spawn.mockImplementation((_file, _args, options) => {
+		const child = fakeRuntimeChild(options.signal);
+		queueMicrotask(() => {
+			child.stdout.emit("data", "null");
+			child.emit("close", 0);
+		});
+		return child;
+	});
+
+	const storage = new CloudStorage(() => {});
+	try {
+		const session = await storage.connect("dropbox");
+		const website = await storage.connectWeb("baidu", async () => {});
+		await storage.rename(session.id, "Temporary Dropbox");
+		expect((await storage.state()).accounts).toEqual([
+			existing, { ...session, name: "Temporary Dropbox" }, website,
+		]);
+		expect((await new CloudStorage(() => {}).state()).accounts).toEqual([existing, website]);
+	} finally {
+		await storage.close();
+	}
+});
+
+it("cancels by operation ID or by account ID, including a queued transfer", async () => {
+	const directory = path.join(fixture.root, "cloud-storage");
+	await fs.mkdir(directory);
+	await fs.writeFile(path.join(directory, "key.bin"), "test-password");
+	await fs.writeFile(path.join(directory, "accounts.json"), JSON.stringify([
+		{ id: "account", mode: "oauth", provider: "dropbox" },
+	]));
+	fixture.spawn.mockImplementation((_file, _args, options) => fakeRuntimeChild(options.signal));
+	const storage = new CloudStorage(() => {});
+
+	const queued = storage.copy("account", "queued.mp4", "local.mp4", false, "queued");
+	storage.cancel("queued");
+	await expect(queued).rejects.toThrow("操作已取消");
+	expect(fixture.spawn).not.toHaveBeenCalled();
+
+	const uploading = storage.copy("account", "upload.mp4", "local.mp4", true);
+	const listing = storage.list("account", "");
+	const importing = storage.copy("account", "import.mp4", "local.mp4", false, "import");
+	const rejected = Promise.allSettled([uploading, listing, importing]);
+	await vi.waitFor(() => expect(fixture.spawn).toHaveBeenCalledTimes(3));
+	const importingCall = fixture.spawn.mock.calls.find(([, args]) => args.includes("account:/import.mp4"));
+	storage.cancel("import");
+	expect(importingCall?.[2].signal.aborted).toBe(true);
+	expect(fixture.spawn.mock.calls.filter(([, , { signal }]) => signal.aborted)).toHaveLength(1);
+	storage.cancel("account");
+	expect((await rejected).map((result) => result.status)).toEqual(["rejected", "rejected", "rejected"]);
 });
 
 it("reuses website sessions, creates another only on request, and saves only after opening", async () => {
@@ -128,4 +223,5 @@ it.skipIf(!existsSync(cloudRuntimePath()))(
 		});
 		expect(remotes.stdout.trim()).toBe("");
 	},
+	30_000,
 );

@@ -31,9 +31,14 @@ import {
 	isVideoWallpaperSource,
 } from "@/lib/wallpapers";
 import { type AspectRatio, formatAspectRatioForCSS } from "@/utils/aspectRatioUtils";
-import { AnnotationOverlay } from "./AnnotationOverlay";
 import { type CaptionEditTarget, normalizeCaptionEditText } from "./captionEditing";
-import { buildActiveCaptionLayout } from "./captionLayout";
+import { buildActiveCaptionLayout, getCaptionPreviewTimeMs } from "./captionLayout";
+import {
+	type TransportSnapshot,
+	useTransportSelector,
+	useTransportStore,
+} from "./state/transportStore";
+import { PreviewAnnotationsLayer } from "./videoPlayback/PreviewAnnotationsLayer";
 import {
 	CAPTION_FONT_WEIGHT,
 	CAPTION_LINE_HEIGHT,
@@ -88,7 +93,6 @@ import {
 	type ZoomRegion,
 	type ZoomTransitionEasing,
 } from "./types";
-import { isAnnotationActiveAtTime } from "./videoPlayback/annotationVisibility";
 import { createClipPlayback, findPreviewClipAtTimelineTime } from "./videoPlayback/clipPlayback";
 import { DEFAULT_FOCUS } from "./videoPlayback/constants";
 import {
@@ -285,6 +289,7 @@ interface VideoPlaybackProps {
 	cursorClickBounceDuration?: number;
 	cursorSway?: number;
 	volume?: number;
+	getClipVolume?: (clip: ClipRegion | null) => number;
 	suspendRendering?: boolean;
 }
 
@@ -372,6 +377,7 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 			cursorClickBounceDuration = DEFAULT_CURSOR_CLICK_BOUNCE_DURATION,
 			cursorSway = DEFAULT_CURSOR_SWAY,
 			volume = 1,
+			getClipVolume,
 			suspendRendering = false,
 		},
 		ref,
@@ -405,6 +411,13 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 				x: 0,
 				y: 0,
 			});
+		const annotationSceneTransformRef = useRef<SceneTransformState>({
+			scale: 1,
+			x: 0,
+			y: 0,
+		});
+		const annotationSceneLayerRef = useRef<HTMLDivElement | null>(null);
+		const transportStore = useTransportStore();
 		const [annotationRecordingRect, setAnnotationRecordingRect] =
 			useState<AnnotationRecordingRect>({
 				x: 0,
@@ -433,9 +446,18 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 			null,
 		);
 		const currentTime = mapTimelineTimeToSourceTime(timelineTime * 1000, clipRegions) / 1000;
-		const isGap = !findPreviewClipAtTimelineTime(timelineTime * 1000, clipRegions);
+		const selectIsGap = useCallback(
+			(snapshot: TransportSnapshot) =>
+				!findPreviewClipAtTimelineTime(snapshot.timelineTime * 1000, clipRegions),
+			[clipRegions],
+		);
+		const isGap = useTransportSelector(
+			selectIsGap,
+			!findPreviewClipAtTimelineTime(timelineTime * 1000, clipRegions),
+		);
 		const clipRegionsRef = useRef(clipRegions);
 		const clipPlaybackRef = useRef<ReturnType<typeof createClipPlayback> | null>(null);
+		const applyClipVolumeRef = useRef<(clip: ClipRegion | null) => void>(() => {});
 		const onPlaybackErrorRef = useRef(onError);
 		const timelineTimeRef = useRef(timelineTime);
 		const playbackCommands = useMemo(
@@ -444,7 +466,10 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 		);
 		useEffect(() => {
 			onPlaybackErrorRef.current = onError;
-			timelineTimeRef.current = timelineTime;
+			// 播放期间由 TransportStore / createClipPlayback 独占推进，禁止用静止的 React prop 回写覆盖
+			if (!isPlayingRef.current) {
+				timelineTimeRef.current = timelineTime;
+			}
 		}, [onError, timelineTime]);
 		const currentTimeRef = useRef(0);
 		useEffect(() => {
@@ -594,12 +619,34 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 			[],
 		);
 
+		const captionMeasureContextRef = useRef<CanvasRenderingContext2D | null>(null);
+
+		const selectCaptionSourceTimeMs = useCallback(
+			(snapshot: TransportSnapshot) =>
+				getCaptionPreviewTimeMs(
+					autoCaptions,
+					autoCaptionSettings,
+					Math.round(snapshot.sourceTime * 1000),
+					snapshot.isPlaying,
+				),
+			[autoCaptionSettings, autoCaptions],
+		);
+		const liveCaptionSourceTimeMs = useTransportSelector(
+			selectCaptionSourceTimeMs,
+			Math.round(currentTime * 1000),
+		);
+
 		const activeCaptionLayout = useMemo(() => {
 			if (
 				!autoCaptionSettings?.enabled ||
 				autoCaptions.length === 0 ||
 				typeof document === "undefined"
 			) {
+				return null;
+			}
+			const captionTimeMs =
+				transportStore !== null ? liveCaptionSourceTimeMs : Math.round(currentTime * 1000);
+			if (captionTimeMs < 0) {
 				return null;
 			}
 
@@ -614,8 +661,12 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 				autoCaptionSettings.maxWidth,
 				fontSize,
 			);
-			const measurementCanvas = document.createElement("canvas");
-			const measurementContext = measurementCanvas.getContext("2d");
+			// 性能优化：复用持久化离屏测绘 Canvas，消除播放期每帧 60 次 document.createElement("canvas") 分配
+			if (!captionMeasureContextRef.current) {
+				const measurementCanvas = document.createElement("canvas");
+				captionMeasureContextRef.current = measurementCanvas.getContext("2d");
+			}
+			const measurementContext = captionMeasureContextRef.current;
 			if (!measurementContext) {
 				return null;
 			}
@@ -624,12 +675,12 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 
 			return buildActiveCaptionLayout({
 				cues: autoCaptions,
-				timeMs: Math.round(currentTime * 1000),
+				timeMs: captionTimeMs,
 				settings: autoCaptionSettings,
 				maxWidthPx: maxTextWidthPx,
 				measureText: (text) => measurementContext.measureText(text).width,
 			});
-		}, [autoCaptionSettings, autoCaptions, currentTime]);
+		}, [autoCaptionSettings, autoCaptions, currentTime, liveCaptionSourceTimeMs, transportStore]);
 		const isCaptionEditing = captionEditSession !== null;
 		const captionEditDraft = captionEditSession?.draft ?? "";
 		const captionEditTargetId = captionEditSession?.target.id ?? null;
@@ -649,8 +700,12 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 				autoCaptionSettings.maxWidth,
 				fontSize,
 			);
-			const measurementCanvas = document.createElement("canvas");
-			const measurementContext = measurementCanvas.getContext("2d");
+			// 性能优化：复用持久化离屏测绘 Canvas，消除播放期每帧 60 次 document.createElement("canvas") 分配
+			if (!captionMeasureContextRef.current) {
+				const measurementCanvas = document.createElement("canvas");
+				captionMeasureContextRef.current = measurementCanvas.getContext("2d");
+			}
+			const measurementContext = captionMeasureContextRef.current;
 			if (!measurementContext) {
 				return null;
 			}
@@ -1084,10 +1139,14 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 			if (!video) return;
 
 			enablePitchPreservingPlayback(video);
-			const nextVolume = Math.max(0, Math.min(1, volume));
-			video.volume = nextVolume;
-			video.muted = nextVolume <= 0.001;
-		}, [volume]);
+			applyClipVolumeRef.current = (clip) => {
+				const nextVolume = Math.max(0, Math.min(1, getClipVolume?.(clip) ?? volume));
+				video.volume = nextVolume;
+				video.muted = nextVolume <= 0.001;
+			};
+			const time = transportStore?.getTime() ?? timelineTimeRef.current;
+			applyClipVolumeRef.current(findPreviewClipAtTimelineTime(time * 1000, clipRegions));
+		}, [clipRegions, getClipVolume, transportStore, volume]);
 
 		useEffect(() => {
 			layoutVideoContentRef.current = layoutVideoContent;
@@ -1550,6 +1609,7 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 		}, [cursorSway, requestPausedFrameRefresh]);
 
 		useEffect(() => {
+			if (isPlayingRef.current) return;
 			const timeMs = currentTime * 1000;
 			currentTimeRef.current = timeMs;
 		}, [currentTime]);
@@ -1915,16 +1975,43 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 			const transport = createClipPlayback({
 				video,
 				getClips: () => clipRegionsRef.current,
+				onClipChange: (clip) => applyClipVolumeRef.current(clip),
 				onSourceSeek: (reason) => {
 					preserveCameraAcrossCut = reason === "cut";
 				},
 				onTime: (time, source) => {
 					timelineTimeRef.current = time;
-					if (source !== null) currentTimeRef.current = source * 1000;
-					onTimeUpdate(time);
+					const resolvedSource =
+						source !== null
+							? source
+							: mapTimelineTimeToSourceTime(time * 1000, clipRegionsRef.current) /
+								1000;
+					currentTimeRef.current = resolvedSource * 1000;
+					if (transportStore) {
+						transportStore.setTime(time, resolvedSource);
+						// 播放期间彻底不触发顶层 React setCurrentTime，仅在暂停态 seek 时同步 React 状态
+						if (!isPlayingRef.current) {
+							onTimeUpdate(time);
+						}
+					} else {
+						onTimeUpdate(time);
+					}
 				},
 				onPlaying: (playing) => {
 					isPlayingRef.current = playing;
+					transportStore?.setPlaying(playing);
+					if (!playing && transportStore) {
+						// 暂停时一次性回写精确落点到 React 状态与注解交互变换，零丢帧且暂停态完全一致
+						onTimeUpdate(timelineTimeRef.current);
+						const finalTransform = annotationSceneTransformRef.current;
+						setAnnotationSceneTransform((current) =>
+							Math.abs(current.scale - finalTransform.scale) < 0.001 &&
+							Math.abs(current.x - finalTransform.x) < 0.1 &&
+							Math.abs(current.y - finalTransform.y) < 0.1
+								? current
+								: { ...finalTransform },
+						);
+					}
 					onPlayStateChange(playing);
 				},
 				onError: (error) =>
@@ -1965,7 +2052,15 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 
 				videoSpriteRef.current = null;
 			};
-		}, [autoPlay, onPlayStateChange, onTimeUpdate, pixiReady, videoReady, playbackCommands]);
+		}, [
+			autoPlay,
+			onPlayStateChange,
+			onTimeUpdate,
+			pixiReady,
+			videoReady,
+			playbackCommands,
+			transportStore,
+		]);
 
 		useEffect(() => {
 			if (!pixiReady || !videoReady) return;
@@ -2006,21 +2101,25 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 				state.x = appliedTransform.x;
 				state.y = appliedTransform.y;
 				state.appliedScale = appliedTransform.scale;
-				setAnnotationSceneTransform((current) => {
-					if (
-						Math.abs(current.scale - appliedTransform.scale) < 0.001 &&
-						Math.abs(current.x - appliedTransform.x) < 0.1 &&
-						Math.abs(current.y - appliedTransform.y) < 0.1
-					) {
-						return current;
-					}
-
-					return {
+				const prevTransform = annotationSceneTransformRef.current;
+				const transformChanged =
+					Math.abs(prevTransform.scale - appliedTransform.scale) >= 0.001 ||
+					Math.abs(prevTransform.x - appliedTransform.x) >= 0.1 ||
+					Math.abs(prevTransform.y - appliedTransform.y) >= 0.1;
+				if (transformChanged) {
+					annotationSceneTransformRef.current = {
 						scale: appliedTransform.scale,
 						x: appliedTransform.x,
 						y: appliedTransform.y,
 					};
-				});
+					// 播放期直接写 DOM matrix 避免缩放动画每秒触发 60–120 次 VideoPlayback React 重渲染
+					if (annotationSceneLayerRef.current) {
+						annotationSceneLayerRef.current.style.transform = `matrix(${appliedTransform.scale}, 0, 0, ${appliedTransform.scale}, ${appliedTransform.x}, ${appliedTransform.y})`;
+					}
+					if (!isPlayingRef.current) {
+						setAnnotationSceneTransform(annotationSceneTransformRef.current);
+					}
+				}
 			};
 
 			const ticker = () => {
@@ -2717,6 +2816,7 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 							</div>
 						) : null}
 						<div
+							ref={annotationSceneLayerRef}
 							className="absolute inset-0"
 							style={{
 								pointerEvents: "none",
@@ -2734,75 +2834,37 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 									height: overlayRef.current?.clientHeight || 600,
 								}}
 							>
-								{(() => {
-									const timeMs = Math.round(timelineTime * 1000);
-									const filtered = (annotationRegions || []).filter(
-										(annotation) =>
-											isAnnotationActiveAtTime(annotation, timeMs),
-									);
-
-									const sorted = [...filtered].sort(
-										(a, b) => a.zIndex - b.zIndex,
-									);
-
-									const handleAnnotationClick = (clickedId: string) => {
-										if (!onSelectAnnotation) return;
-
-										if (
-											clickedId === selectedAnnotationId &&
-											sorted.length > 1
-										) {
-											const currentIndex = sorted.findIndex(
-												(a) => a.id === clickedId,
-											);
-											const nextIndex = (currentIndex + 1) % sorted.length;
-											onSelectAnnotation(sorted[nextIndex].id);
-										} else {
-											onSelectAnnotation(clickedId);
-										}
-									};
-
-									return sorted.map((annotation) => (
-										<AnnotationOverlay
-											key={annotation.id}
-											annotation={annotation}
-											isSelected={annotation.id === selectedAnnotationId}
-											containerWidth={
-												annotationRecordingRect.width ||
-												overlayRef.current?.clientWidth ||
-												800
-											}
-											containerHeight={
-												annotationRecordingRect.height ||
-												overlayRef.current?.clientHeight ||
-												600
-											}
-											recordingRect={{
-												x: annotationRecordingRect.x,
-												y: annotationRecordingRect.y,
-												width:
-													annotationRecordingRect.width ||
-													overlayRef.current?.clientWidth ||
-													800,
-												height:
-													annotationRecordingRect.height ||
-													overlayRef.current?.clientHeight ||
-													600,
-											}}
-											sceneTransform={{ scale: 1, x: 0, y: 0 }}
-											interactionScale={annotationSceneTransform.scale}
-											onPositionChange={(id, position) =>
-												onAnnotationPositionChange?.(id, position)
-											}
-											onSizeChange={(id, size) =>
-												onAnnotationSizeChange?.(id, size)
-											}
-											onClick={handleAnnotationClick}
-											zIndex={annotation.zIndex}
-											isSelectedBoost={annotation.id === selectedAnnotationId}
-										/>
-									));
-								})()}
+								<PreviewAnnotationsLayer
+									annotationRegions={annotationRegions || []}
+									fallbackTimelineTime={timelineTime}
+									selectedAnnotationId={selectedAnnotationId ?? null}
+									containerWidth={
+										annotationRecordingRect.width ||
+										overlayRef.current?.clientWidth ||
+										800
+									}
+									containerHeight={
+										annotationRecordingRect.height ||
+										overlayRef.current?.clientHeight ||
+										600
+									}
+									recordingRect={{
+										x: annotationRecordingRect.x,
+										y: annotationRecordingRect.y,
+										width:
+											annotationRecordingRect.width ||
+											overlayRef.current?.clientWidth ||
+											800,
+										height:
+											annotationRecordingRect.height ||
+											overlayRef.current?.clientHeight ||
+											600,
+									}}
+									interactionScale={annotationSceneTransform.scale}
+									onAnnotationPositionChange={onAnnotationPositionChange}
+									onAnnotationSizeChange={onAnnotationSizeChange}
+									onSelectAnnotation={onSelectAnnotation}
+								/>
 							</div>
 						</div>
 					</div>

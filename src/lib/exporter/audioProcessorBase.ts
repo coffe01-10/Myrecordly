@@ -5,6 +5,18 @@ import type { TrimLikeRegion } from "./audioProcessorShared";
 export class AudioProcessorBase {
 	protected cancelled = false;
 	protected onProgress?: (progress: number) => void;
+	private cancelListeners = new Set<() => void>();
+
+	protected onCancel(listener: () => void): () => void {
+		if (this.cancelled) {
+			listener();
+			return () => undefined;
+		}
+		this.cancelListeners.add(listener);
+		return () => {
+			this.cancelListeners.delete(listener);
+		};
+	}
 	protected createWavHeader(
 		sampleRate: number,
 		numChannels: number,
@@ -150,5 +162,13 @@ export class AudioProcessorBase {
 
 	cancel() {
 		this.cancelled = true;
+		for (const listener of [...this.cancelListeners]) {
+			try {
+				listener();
+			} catch {
+				// 忽略取消唤醒回调中的异常
+			}
+		}
+		this.cancelListeners.clear();
 	}
 }

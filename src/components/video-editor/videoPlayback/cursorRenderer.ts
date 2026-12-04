@@ -36,11 +36,23 @@ type CursorPackVariant = "default" | "pointer";
 
 type LoadedCursorAsset = {
 	texture: Texture;
-	image: HTMLImageElement;
+	image: HTMLImageElement | ImageBitmap;
 	aspectRatio: number;
 	anchorX: number;
 	anchorY: number;
 };
+
+export interface WorkerCursorAssetEntry {
+	bitmap: ImageBitmap;
+	aspectRatio: number;
+	anchorX: number;
+	anchorY: number;
+}
+
+export interface WorkerCursorAssetBundle {
+	style: CursorStyle;
+	assets: Partial<Record<CursorAssetKey, WorkerCursorAssetEntry>>;
+}
 
 type LoadedCursorPackAssets = Record<CursorPackVariant, LoadedCursorAsset>;
 
@@ -118,7 +130,6 @@ const CURSOR_DIRECTIONAL_BLUR_STRENGTH = 2;
 const CURSOR_TIME_DISCONTINUITY_MS = 100;
 const CURSOR_SWAY_SMOOTHING_MULTIPLIER = 0.7;
 const CURSOR_SWAY_SMOOTHING_OFFSET = 0.18;
-const CURSOR_SVG_DROP_SHADOW_FILTER = "drop-shadow(0px 2px 3px rgba(0, 0, 0, 0.35))";
 const CURSOR_SHADOW_COLOR = 0x000000;
 const CURSOR_SHADOW_ALPHA = 0.35;
 const CURSOR_SHADOW_OFFSET_X = 0;
@@ -438,8 +449,12 @@ function trimCanvasToAlpha(canvas: HTMLCanvasElement, hotspot?: { x: number; y: 
 
 async function createInvertedCursorAsset(asset: LoadedCursorAsset): Promise<LoadedCursorAsset> {
 	const canvas = document.createElement("canvas");
-	canvas.width = asset.image.naturalWidth;
-	canvas.height = asset.image.naturalHeight;
+	const sourceWidth =
+		"naturalWidth" in asset.image ? asset.image.naturalWidth : asset.image.width;
+	const sourceHeight =
+		"naturalHeight" in asset.image ? asset.image.naturalHeight : asset.image.height;
+	canvas.width = sourceWidth;
+	canvas.height = sourceHeight;
 	const ctx = canvas.getContext("2d")!;
 	ctx.drawImage(asset.image, 0, 0);
 	const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -704,6 +719,95 @@ export async function buildNativeCursorAtlas(
 }
 
 /**
+ * 在主线程（具备完整 SVG/DOM 光栅化能力）预烘培当前导出所需样式的光标位图包，
+ * 以便零拷贝 transfer 给 OffscreenCanvas Export Worker，避免 Worker 内访问 document / Image。
+ */
+export async function exportWorkerCursorAssets(
+	style: CursorStyle = DEFAULT_CURSOR_STYLE,
+): Promise<{ bundle: WorkerCursorAssetBundle; transferables: ImageBitmap[] } | null> {
+	if (typeof document === "undefined" || typeof createImageBitmap !== "function") {
+		return null;
+	}
+
+	await preloadCursorAssets();
+	const assets: Partial<Record<CursorAssetKey, WorkerCursorAssetEntry>> = {};
+	const transferables: ImageBitmap[] = [];
+	const bitmapCache = new Map<HTMLImageElement | ImageBitmap, ImageBitmap>();
+
+	for (const key of SUPPORTED_CURSOR_KEYS) {
+		const loaded = getNativeCursorAtlasAsset(style, key);
+		if (!loaded?.image) {
+			continue;
+		}
+		// 同一图像引用（例如 dot/figma 单图样式）复用克隆，避免多余解码但保证每条独立所有权
+		let bitmap: ImageBitmap;
+		if (bitmapCache.has(loaded.image)) {
+			bitmap = await createImageBitmap(loaded.image);
+		} else {
+			bitmap = await createImageBitmap(loaded.image);
+			bitmapCache.set(loaded.image, bitmap);
+		}
+		assets[key] = {
+			bitmap,
+			aspectRatio: loaded.aspectRatio,
+			anchorX: loaded.anchorX,
+			anchorY: loaded.anchorY,
+		};
+		transferables.push(bitmap);
+	}
+
+	return {
+		bundle: { style, assets },
+		transferables,
+	};
+}
+
+/**
+ * 在 OffscreenCanvas Worker 中注入主线程预光栅化的光标纹理包，
+ * 使 `preloadCursorAssets()` 与 `PixiCursorOverlay` 全程零 DOM 依赖直接走 GPU Texture。
+ */
+export function hydrateWorkerCursorAssets(bundle: WorkerCursorAssetBundle): void {
+	const hydratedMap: Partial<Record<CursorAssetKey, LoadedCursorAsset>> = {};
+	for (const [key, entry] of Object.entries(bundle.assets) as Array<
+		[CursorAssetKey, WorkerCursorAssetEntry | undefined]
+	>) {
+		if (!entry?.bitmap) {
+			continue;
+		}
+		const texture = configureCursorTexture(Texture.from(entry.bitmap));
+		hydratedMap[key] = {
+			texture,
+			image: entry.bitmap,
+			aspectRatio: entry.aspectRatio,
+			anchorX: entry.anchorX,
+			anchorY: entry.anchorY,
+		};
+	}
+
+	const fallbackAsset = hydratedMap.arrow ?? Object.values(hydratedMap)[0];
+	if (!fallbackAsset) {
+		return;
+	}
+
+	loadedCursorAssets = hydratedMap;
+	if (isStatefulCursorStyle(bundle.style)) {
+		loadedCursorSetAssets[bundle.style] = hydratedMap;
+	} else if (isSingleCursorStyle(bundle.style)) {
+		loadedCursorStyleAssets[bundle.style] = fallbackAsset;
+	} else {
+		const pointerAsset = hydratedMap.pointer ?? fallbackAsset;
+		loadedCursorPackAssets[bundle.style] = {
+			default: fallbackAsset,
+			pointer: pointerAsset,
+		};
+	}
+
+	cursorAssetsPromise = Promise.resolve();
+	cursorPackAssetsPromise = Promise.resolve();
+	loadedCursorPackSourcesSignature = buildCursorPackSourcesSignature(getCursorPackSources());
+}
+
+/**
  * Interpolates cursor position from telemetry samples at a given time.
  * Uses linear interpolation between the two nearest samples.
  */
@@ -764,63 +868,77 @@ function findLatestSample(samples: CursorTelemetryPoint[], timeMs: number) {
 	return samples[lo]?.timeMs <= timeMs ? samples[lo] : null;
 }
 
-function findLatestInteractionSample(samples: CursorTelemetryPoint[], timeMs: number) {
-	for (let index = samples.length - 1; index >= 0; index -= 1) {
-		const sample = samples[index];
-		if (sample.timeMs > timeMs) {
-			continue;
-		}
-
-		if (
-			sample.interactionType === "click" ||
-			sample.interactionType === "double-click" ||
-			sample.interactionType === "right-click" ||
-			sample.interactionType === "middle-click"
-		) {
-			return sample;
-		}
-	}
-
-	return null;
+interface TelemetryLookupIndex {
+	length: number;
+	clicks: CursorTelemetryPoint[];
+	typedNonClicks: CursorTelemetryPoint[];
 }
 
-function findLatestStableCursorType(samples: CursorTelemetryPoint[], timeMs: number) {
-	// Binary search to find position at timeMs, then scan backwards
+const telemetryLookupCache = new WeakMap<CursorTelemetryPoint[], TelemetryLookupIndex>();
+
+function isClickInteractionType(interactionType?: CursorTelemetryPoint["interactionType"]): boolean {
+	return (
+		interactionType === "click" ||
+		interactionType === "double-click" ||
+		interactionType === "right-click" ||
+		interactionType === "middle-click"
+	);
+}
+
+function getTelemetryLookupIndex(samples: CursorTelemetryPoint[]): TelemetryLookupIndex {
+	const cached = telemetryLookupCache.get(samples);
+	if (cached && cached.length === samples.length) {
+		return cached;
+	}
+	const clicks: CursorTelemetryPoint[] = [];
+	const typedNonClicks: CursorTelemetryPoint[] = [];
+	for (let i = 0; i < samples.length; i += 1) {
+		const sample = samples[i];
+		if (isClickInteractionType(sample.interactionType)) {
+			clicks.push(sample);
+		} else if (sample.cursorType) {
+			typedNonClicks.push(sample);
+		}
+	}
+	const index: TelemetryLookupIndex = { length: samples.length, clicks, typedNonClicks };
+	telemetryLookupCache.set(samples, index);
+	return index;
+}
+
+function findLatestByTime(
+	orderedSamples: CursorTelemetryPoint[],
+	timeMs: number,
+): CursorTelemetryPoint | null {
+	const len = orderedSamples.length;
+	if (len === 0) return null;
+	if (orderedSamples[0].timeMs > timeMs) return null;
+	if (orderedSamples[len - 1].timeMs <= timeMs) return orderedSamples[len - 1];
 	let lo = 0;
-	let hi = samples.length - 1;
+	let hi = len - 1;
 	while (lo < hi) {
-		const mid = Math.ceil((lo + hi) / 2);
-		if (samples[mid].timeMs <= timeMs) {
+		const mid = (lo + hi + 1) >> 1;
+		if (orderedSamples[mid].timeMs <= timeMs) {
 			lo = mid;
 		} else {
 			hi = mid - 1;
 		}
 	}
+	return orderedSamples[lo].timeMs <= timeMs ? orderedSamples[lo] : null;
+}
 
-	// Scan backwards from the position to find a sample with cursorType
-	// Skip click events only (not mouseup) to avoid transient re-type during clicks
-	for (let index = lo; index >= 0; index -= 1) {
-		const sample = samples[index];
-		if (sample.timeMs > timeMs) {
-			continue;
-		}
+function findLatestInteractionSample(samples: CursorTelemetryPoint[], timeMs: number) {
+	// 性能优化：基于 WeakMap 预索引点击事件 + O(log K) 二分查找，消除导出期每帧 O(N) 倒扫导致的 O(F*N) 退化
+	const { clicks } = getTelemetryLookupIndex(samples);
+	return findLatestByTime(clicks, timeMs);
+}
 
-		if (!sample.cursorType) {
-			continue;
-		}
-
-		if (
-			sample.interactionType === "click" ||
-			sample.interactionType === "double-click" ||
-			sample.interactionType === "right-click" ||
-			sample.interactionType === "middle-click"
-		) {
-			continue;
-		}
-
-		return sample.cursorType;
+function findLatestStableCursorType(samples: CursorTelemetryPoint[], timeMs: number) {
+	// 性能优化：直接二分查询预索引的带 cursorType 非点击采样点，时间复杂度 O(log M)
+	const { typedNonClicks } = getTelemetryLookupIndex(samples);
+	const latestTyped = findLatestByTime(typedNonClicks, timeMs);
+	if (latestTyped?.cursorType) {
+		return latestTyped.cursorType;
 	}
-
 	return findLatestSample(samples, timeMs)?.cursorType ?? "arrow";
 }
 
@@ -918,82 +1036,6 @@ function drawClickEffectGraphics(
 	graphics.stroke({ width: Math.max(1.4, strokeWidth * 0.72), color, alpha: alpha * 0.42 });
 	graphics.circle(px, py, Math.max(3, baseRadius * 0.18));
 	graphics.fill({ color, alpha: alpha * 0.14 });
-}
-
-function drawClickEffectOnCanvas(
-	ctx: CanvasRenderingContext2D,
-	effect: CursorClickEffectStyle,
-	px: number,
-	py: number,
-	cursorSize: number,
-	clickProgress: number,
-	effectScale: number,
-	effectOpacity: number,
-	effectColor: string = DEFAULT_CURSOR_CLICK_EFFECT_COLOR,
-) {
-	if (effect === "none" || clickProgress <= 0) {
-		return;
-	}
-
-	const reveal = 1 - clickProgress;
-	const alpha = clickProgress * effectOpacity;
-	const color = getClickEffectColor(effectColor);
-	const strokeColor = `rgba(${(color >> 16) & 255}, ${(color >> 8) & 255}, ${color & 255}, `;
-	const baseRadius = Math.max(12, cursorSize * 0.55 * effectScale);
-	const strokeWidth = Math.max(2, cursorSize * 0.08);
-
-	ctx.save();
-
-	if (effect === "ripple") {
-		const ripple = getExtensionStyleRippleMetrics(
-			cursorSize,
-			clickProgress,
-			effectScale,
-			effectOpacity,
-		);
-		ctx.lineWidth = ripple.strokeWidth;
-		ctx.strokeStyle = `${strokeColor}${ripple.alpha.toFixed(3)})`;
-		ctx.beginPath();
-		ctx.arc(px, py, ripple.radius, 0, Math.PI * 2);
-		ctx.stroke();
-		ctx.restore();
-		return;
-	}
-
-	if (effect === "spotlight") {
-		const glowRadius = baseRadius + reveal * cursorSize * effectScale;
-		const innerRadius = Math.max(baseRadius * 0.72, glowRadius * 0.76);
-		ctx.lineWidth = Math.max(1.25, strokeWidth * 0.68);
-		ctx.strokeStyle = `${strokeColor}${(alpha * 0.28).toFixed(3)})`;
-		ctx.beginPath();
-		ctx.arc(px, py, glowRadius, 0, Math.PI * 2);
-		ctx.stroke();
-		ctx.lineWidth = Math.max(1.5, strokeWidth * 0.75);
-		ctx.strokeStyle = `${strokeColor}${(alpha * 0.5).toFixed(3)})`;
-		ctx.beginPath();
-		ctx.arc(px, py, innerRadius, 0, Math.PI * 2);
-		ctx.stroke();
-		ctx.restore();
-		return;
-	}
-
-	const echoOuterRadius = baseRadius + reveal * cursorSize * 1.22 * effectScale;
-	const echoInnerRadius = Math.max(baseRadius * 0.58, echoOuterRadius * 0.62);
-	ctx.lineWidth = strokeWidth;
-	ctx.strokeStyle = `${strokeColor}${(alpha * 0.72).toFixed(3)})`;
-	ctx.beginPath();
-	ctx.arc(px, py, echoOuterRadius, 0, Math.PI * 2);
-	ctx.stroke();
-	ctx.lineWidth = Math.max(1.4, strokeWidth * 0.72);
-	ctx.strokeStyle = `${strokeColor}${(alpha * 0.42).toFixed(3)})`;
-	ctx.beginPath();
-	ctx.arc(px, py, echoInnerRadius, 0, Math.PI * 2);
-	ctx.stroke();
-	ctx.fillStyle = `${strokeColor}${(alpha * 0.14).toFixed(3)})`;
-	ctx.beginPath();
-	ctx.arc(px, py, Math.max(3, baseRadius * 0.18), 0, Math.PI * 2);
-	ctx.fill();
-	ctx.restore();
 }
 
 function getCursorVisualState(
@@ -1633,82 +1675,4 @@ export class PixiCursorOverlay {
 		this.cursorMotionBlurFilter.destroy();
 		this.container.destroy({ children: true });
 	}
-}
-
-export function drawCursorOnCanvas(
-	ctx: CanvasRenderingContext2D,
-	samples: CursorTelemetryPoint[],
-	timeMs: number,
-	viewport: CursorViewportRect,
-	smoothedState: SmoothedCursorState,
-	config: CursorRenderConfig = DEFAULT_CURSOR_CONFIG,
-): void {
-	if (samples.length === 0 || viewport.width <= 0 || viewport.height <= 0) return;
-
-	const target = interpolateCursorPosition(samples, timeMs);
-	if (!target) return;
-
-	const projectedTarget = projectCursorPositionToViewport(target, viewport.sourceCrop);
-	if (!projectedTarget.visible) return;
-
-	smoothedState.update(projectedTarget.cx, projectedTarget.cy, timeMs);
-
-	const px = viewport.x + smoothedState.x * viewport.width;
-	const py = viewport.y + smoothedState.y * viewport.height;
-	const h = config.dotRadius * getCursorViewportScale(viewport.width, config.minViewportScale);
-	const { cursorType, clickSample, clickBounceProgress, clickProgress } = getCursorVisualState(
-		samples,
-		timeMs,
-		config.clickBounceDuration,
-		config.clickEffectDurationMs,
-	);
-	const projectedClickSample = clickSample
-		? projectCursorPositionToViewport(clickSample, viewport.sourceCrop)
-		: null;
-	const clickEffectPx =
-		projectedClickSample && projectedClickSample.visible
-			? viewport.x + projectedClickSample.cx * viewport.width
-			: px;
-	const clickEffectPy =
-		projectedClickSample && projectedClickSample.visible
-			? viewport.y + projectedClickSample.cy * viewport.height
-			: py;
-	const spriteKey = (
-		cursorType && loadedCursorAssets[cursorType] ? cursorType : "arrow"
-	) as CursorAssetKey;
-	const asset = isStatefulCursorStyle(config.style)
-		? getStatefulCursorAsset(config.style, spriteKey)
-		: isSingleCursorStyle(config.style)
-			? getCursorStyleAsset(config.style)
-			: getCursorPackStyleAsset(config.style, spriteKey);
-	const bounceScale = Math.max(
-		0.72,
-		1 - Math.sin(clickBounceProgress * Math.PI) * (0.08 * config.clickBounce),
-	);
-	const effectHeight = h * getCursorStyleSizeMultiplier(config.style);
-	const drawHeight = effectHeight * bounceScale;
-	drawClickEffectOnCanvas(
-		ctx,
-		config.clickEffect,
-		clickEffectPx,
-		clickEffectPy,
-		effectHeight,
-		clickProgress,
-		config.clickEffectScale,
-		config.clickEffectOpacity,
-		config.clickEffectColor,
-	);
-
-	ctx.save();
-	if (config.style !== "figma") {
-		ctx.filter = CURSOR_SVG_DROP_SHADOW_FILTER;
-	}
-
-	const drawWidth = drawHeight * asset.aspectRatio;
-	const hotspotX = asset.anchorX * drawWidth;
-	const hotspotY = asset.anchorY * drawHeight;
-	ctx.globalAlpha = config.dotAlpha;
-	ctx.drawImage(asset.image, px - hotspotX, py - hotspotY, drawWidth, drawHeight);
-
-	ctx.restore();
 }

@@ -107,7 +107,10 @@ export function getSquircleSvgPath(rect: SquircleRect) {
 		.join(" ")} Z`;
 }
 
-export function drawSquircleOnCanvas(ctx: CanvasRenderingContext2D, rect: SquircleRect) {
+export function drawSquircleOnCanvas(
+	ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
+	rect: SquircleRect,
+) {
 	const points = getSquirclePathPoints(rect);
 	if (points.length === 0) {
 		return;

@@ -60,3 +60,47 @@ describe("modern export audio cancellation", () => {
 		expect(mux).not.toHaveBeenCalled();
 	});
 });
+
+it.each(["error", "success"])("does not fall back after a cancelled worker reports %s", async (outcome) => {
+	const worker = new EventTarget();
+	const post = vi.fn();
+	const terminate = vi.fn();
+	const discard = vi.fn(async () => ({ success: true }));
+	const getExportHardwareInfo = vi.fn();
+	vi.stubGlobal("Worker", function () { return Object.assign(worker, { postMessage: post, terminate }); });
+	vi.stubGlobal("OffscreenCanvas", class {});
+	vi.stubGlobal("VideoEncoder", class {});
+	vi.stubGlobal("window", {
+		location: { protocol: "http:", href: "http://127.0.0.1:5173/" },
+		electronAPI: { getExportHardwareInfo, discardExportedTemp: discard },
+	});
+	const exporter = new ModernVideoExporter({
+		videoUrl: "http://127.0.0.1:5173/source.mp4",
+		width: 320,
+		height: 180,
+		frameRate: 30,
+		bitrate: 1_000_000,
+		wallpaper: "#000000",
+		zoomRegions: [],
+		showCursor: false,
+		showShadow: false,
+		shadowIntensity: 0,
+		backgroundBlur: 0,
+		cropRegion: { x: 0, y: 0, width: 1, height: 1 },
+		backendPreference: "webcodecs",
+	});
+	const pending = exporter.export();
+	await vi.waitFor(() => expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: "start" }), []));
+	exporter.cancel();
+	if (outcome === "error") {
+		worker.dispatchEvent(Object.assign(new Event("error"), { message: "Worker failed" }));
+	} else {
+		worker.dispatchEvent(new MessageEvent("message", {
+			data: { type: "result", result: { success: true, tempFilePath: "video.mp4" } },
+		}));
+	}
+	await expect(pending).resolves.toEqual({ success: false, error: "Export cancelled" });
+	expect(getExportHardwareInfo).not.toHaveBeenCalled();
+	expect(terminate).toHaveBeenCalledOnce();
+	if (outcome === "success") expect(discard).toHaveBeenCalledExactlyOnceWith("video.mp4");
+});

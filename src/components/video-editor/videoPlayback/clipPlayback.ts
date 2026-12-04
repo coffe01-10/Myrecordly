@@ -26,6 +26,7 @@ export function createClipPlayback({
 	onPlaying,
 	onError,
 	onSourceSeek,
+	onClipChange,
 }: {
 	video: HTMLVideoElement;
 	getClips: () => ClipRegion[];
@@ -33,6 +34,7 @@ export function createClipPlayback({
 	onPlaying: (playing: boolean) => void;
 	onError: (error: unknown) => void;
 	onSourceSeek?: (reason: "cut" | "seek") => void;
+	onClipChange?: (clip: ClipRegion | null) => void;
 }) {
 	let timeMs = 0;
 	let playing = false;
@@ -91,6 +93,7 @@ export function createClipPlayback({
 		const sourceMs = clip
 			? getClipSourceStartMs(clip) + (timeMs - clip.startMs) * clip.speed
 			: null;
+		if (clip !== activeClip) onClipChange?.(clip);
 		if (clip && sourceMs !== null) {
 			try {
 				if (video.playbackRate !== clip.speed) video.playbackRate = clip.speed;

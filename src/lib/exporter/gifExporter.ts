@@ -274,9 +274,17 @@ export class GifExporter {
 			}
 
 			// Render the GIF
-			const blob = await new Promise<Blob>((resolve, _reject) => {
+			const blob = await new Promise<Blob>((resolve, reject) => {
+				if (this.cancelled) {
+					reject(new Error("Export cancelled"));
+					return;
+				}
 				this.gif!.on("finished", (blob: Blob) => {
 					resolve(blob);
+				});
+				// 监听 abort 事件，防止在 Finalizing 阶段取消导出时 Promise 永久挂死
+				this.gif!.on("abort", () => {
+					reject(new Error("Export cancelled"));
 				});
 
 				// Track rendering progress
@@ -311,8 +319,9 @@ export class GifExporter {
 	}
 
 	private addRenderedGifFrame(frameDelay: number) {
-		const canvas = this.renderer!.getCanvas();
-		this.gif!.addFrame(canvas, { delay: frameDelay, copy: true });
+		const imageData = this.renderer!.extractImageData?.();
+		const frameInput = imageData ?? this.renderer!.getCanvas();
+		this.gif!.addFrame(frameInput, { delay: frameDelay, copy: true });
 	}
 
 	private reportProgress(currentFrame: number, totalFrames: number) {

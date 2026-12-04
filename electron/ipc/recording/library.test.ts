@@ -53,6 +53,18 @@ import { getCompanionAudioFallbackInfo } from "./diagnostics";
 const require = createRequire(import.meta.url);
 const ffmpeg = require("ffmpeg-static") as string;
 const run = promisify(execFile);
+
+async function tryCreateSymlink(target: string, linkPath: string): Promise<boolean> {
+	try {
+		await fs.symlink(target, linkPath);
+		return true;
+	} catch (error) {
+		if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+			return false;
+		}
+		throw error;
+	}
+}
 beforeEach(async () => {
 	state.root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "recordly-library-")));
 	state.approved.clear();
@@ -72,7 +84,7 @@ it("lists recordings, moves recordings and their companions to Trash with revers
 		path.join(state.root, "recording-new.mic.wav"),
 	])
 		await fs.writeFile(name, "fixture");
-	await fs.symlink(first, path.join(state.root, "linked.mp4"));
+	await tryCreateSymlink(first, path.join(state.root, "linked.mp4"));
 	expect((await listRecordings()).map((entry) => entry.path).sort()).toEqual(
 		[first, second].sort(),
 	);
@@ -351,7 +363,7 @@ it("Raw includes camera and audio sources without including metadata or symlinks
 	const files = ["screen.mp4", "screen.webcam.mp4", "screen.mic.wav", "screen.system.m4a"];
 	for (const name of [...files, "screen.cursor.json"])
 		await fs.writeFile(path.join(state.root, name), "fixture");
-	await fs.symlink(path.join(state.root, "screen.mp4"), path.join(state.root, "linked.mp4"));
+	await tryCreateSymlink(path.join(state.root, "screen.mp4"), path.join(state.root, "linked.mp4"));
 	expect((await listRecordings(true)).map((entry) => entry.name).sort()).toEqual(files.sort());
 	expect((await listRecordings()).map((entry) => entry.name)).toEqual(["screen.mp4"]);
 });

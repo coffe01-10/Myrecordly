@@ -21,6 +21,7 @@ interface UseTimelineAudioActionsParams {
 		videoDuration: number;
 		totalMs: number;
 		currentTimeMs: number;
+		getCurrentTimeMs?: () => number;
 	};
 	regions: {
 		audio: TimelineAudioRegion[];
@@ -83,7 +84,7 @@ export function useTimelineAudioActions({
 	onAudioAdded,
 	deps: depsOverrides,
 }: UseTimelineAudioActionsParams) {
-	const { videoDuration, totalMs, currentTimeMs } = timeline;
+	const { videoDuration, totalMs, currentTimeMs, getCurrentTimeMs } = timeline;
 	const { audio: audioRegions } = regions;
 	const t = useScopedT("timeline");
 	const deps = useMemo(() => buildTimelineAudioActionsDeps(depsOverrides), [depsOverrides]);
@@ -106,7 +107,8 @@ export function useTimelineAudioActions({
 				return;
 			}
 
-			const startPos = Math.max(0, Math.min(currentTimeMs, totalMs));
+			const liveTimeMs = getCurrentTimeMs ? getCurrentTimeMs() : currentTimeMs;
+			const startPos = Math.max(0, Math.min(liveTimeMs, totalMs));
 			if (totalMs - startPos <= 0) {
 				deps.reportError(t("audio.cannotPlace"), t("audio.noSpace"));
 				return;
@@ -130,7 +132,7 @@ export function useTimelineAudioActions({
 				placement.trackIndex,
 			);
 		},
-		[videoDuration, totalMs, onAudioAdded, deps, currentTimeMs, audioRegions, t],
+		[videoDuration, totalMs, onAudioAdded, deps, currentTimeMs, getCurrentTimeMs, audioRegions, t],
 	);
 
 	return { handleAddAudio };

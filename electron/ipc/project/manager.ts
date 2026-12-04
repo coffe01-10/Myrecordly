@@ -55,6 +55,36 @@ export function isPathInsideDirectory(candidatePath: string, directoryPath: stri
 	);
 }
 
+const SENSITIVE_USER_DATA_ENTRIES = new Set([
+	"cloud-storage",
+	"google-oauth-desktop.json",
+	"google-session.bin",
+	"automation.json",
+	"app-settings.json",
+	"recent-projects.json",
+	"cookies",
+	"cookies-journal",
+	"network",
+	"local storage",
+	"session storage",
+	"indexeddb",
+	"preferences",
+]);
+
+function isSensitiveUserDataPath(candidatePath: string): boolean {
+	const normalizedCandidate = normalizePath(candidatePath);
+	const normalizedUserData = normalizePath(USER_DATA_PATH);
+	if (!isPathInsideDirectory(normalizedCandidate, normalizedUserData)) {
+		return false;
+	}
+	const relative = path.relative(normalizedUserData, normalizedCandidate);
+	if (!relative) {
+		return true;
+	}
+	const topSegment = relative.split(path.sep)[0]?.toLowerCase() ?? "";
+	return SENSITIVE_USER_DATA_ENTRIES.has(topSegment);
+}
+
 export function isAllowedLocalReadPath(candidatePath: string) {
 	const allowedPrefixes = [
 		RECORDINGS_DIR,
@@ -63,6 +93,11 @@ export function isAllowedLocalReadPath(candidatePath: string) {
 		app.getPath("temp"),
 	];
 	const normalizedCandidatePath = normalizePath(candidatePath);
+
+	// 安全加固：无论是否位于 USER_DATA_PATH 或白名单内，一律硬拒绝读取凭据、Token、Cookie 与配置文件
+	if (isSensitiveUserDataPath(normalizedCandidatePath)) {
+		return false;
+	}
 
 	// Canonicalize so a symlink placed under an allowed prefix can't smuggle in a
 	// target that lives outside it. realpathSync throws when the path doesn't
@@ -74,6 +109,10 @@ export function isAllowedLocalReadPath(candidatePath: string) {
 		canonicalCandidatePath = normalizePath(realpathSync(normalizedCandidatePath));
 	} catch {
 		// File may not exist yet; keep the lexical path.
+	}
+
+	if (isSensitiveUserDataPath(canonicalCandidatePath)) {
+		return false;
 	}
 
 	// Security: only allow paths under app-managed directories or paths the user

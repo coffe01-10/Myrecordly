@@ -73,19 +73,66 @@ export function isAutoRecordingPath(filePath: string) {
 }
 
 export async function moveFileWithOverwrite(sourcePath: string, destinationPath: string) {
+	if (path.resolve(sourcePath) === path.resolve(destinationPath)) {
+		return;
+	}
+	// 先确认源文件存在，绝不在源文件缺失或并发重入时提前删除目标视频
+	await fs.access(sourcePath);
 	await fs.mkdir(path.dirname(destinationPath), { recursive: true });
-	await fs.rm(destinationPath, { force: true });
+
+	const moveIntoPlace = async () => {
+		try {
+			await fs.rename(sourcePath, destinationPath);
+		} catch (error) {
+			const nodeError = error as NodeJS.ErrnoException;
+			if (nodeError.code !== "EXDEV") {
+				throw error;
+			}
+			const tempCopyPath = `${destinationPath}.${process.pid}.${Date.now()}.tmp`;
+			try {
+				await fs.copyFile(sourcePath, tempCopyPath);
+				await fs.rename(tempCopyPath, destinationPath);
+				await fs.unlink(sourcePath);
+			} catch (copyError) {
+				await fs.rm(tempCopyPath, { force: true }).catch(() => undefined);
+				throw copyError;
+			}
+		}
+	};
 
 	try {
-		await fs.rename(sourcePath, destinationPath);
+		await moveIntoPlace();
 	} catch (error) {
 		const nodeError = error as NodeJS.ErrnoException;
-		if (nodeError.code !== "EXDEV") {
+		if (
+			nodeError.code !== "EEXIST" &&
+			nodeError.code !== "EPERM" &&
+			nodeError.code !== "EACCES"
+		) {
 			throw error;
 		}
-
-		await fs.copyFile(sourcePath, destinationPath);
-		await fs.unlink(sourcePath);
+		// Windows 上目标已存在时，先移至临时备份，成功后再删除备份；失败则回滚避免数据丢失
+		const backupPath = `${destinationPath}.${process.pid}.${Date.now()}.bak`;
+		let backedUp = false;
+		try {
+			await fs.rename(destinationPath, backupPath);
+			backedUp = true;
+		} catch (backupError) {
+			if ((backupError as NodeJS.ErrnoException).code !== "ENOENT") {
+				throw error;
+			}
+		}
+		try {
+			await moveIntoPlace();
+			if (backedUp) {
+				await fs.rm(backupPath, { force: true }).catch(() => undefined);
+			}
+		} catch (replaceError) {
+			if (backedUp) {
+				await fs.rename(backupPath, destinationPath).catch(() => undefined);
+			}
+			throw replaceError;
+		}
 	}
 }
 

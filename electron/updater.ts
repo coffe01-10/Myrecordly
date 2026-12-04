@@ -1,4 +1,4 @@
-import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import type { MessageBoxOptions, MessageBoxReturnValue } from "electron";
 import { app, BrowserWindow, dialog } from "electron";
@@ -110,18 +110,30 @@ function summarizeError(error: unknown) {
 	return String(error);
 }
 
+const MAX_UPDATER_LOG_BYTES = 1024 * 1024;
+let updaterLogQueue: Promise<void> = Promise.resolve();
+let updaterLogDirEnsured = false;
+
 function writeUpdaterLog(message: string, detail?: unknown) {
-	try {
-		fs.mkdirSync(path.dirname(UPDATER_LOG_PATH), { recursive: true });
-		const suffix = detail === undefined ? "" : ` ${summarizeError(detail)}`;
-		fs.appendFileSync(
-			UPDATER_LOG_PATH,
-			`${new Date().toISOString()} ${message}${suffix}\n`,
-			"utf8",
-		);
-	} catch (logError) {
-		console.error("Failed to write updater log:", logError);
-	}
+	const suffix = detail === undefined ? "" : ` ${summarizeError(detail)}`;
+	const line = `${new Date().toISOString()} ${message}${suffix}\n`;
+	// 异步串行落盘 + 1MB 轮转上限，避免 download-progress 高频触发 fs.appendFileSync 阻塞主进程事件循环
+	updaterLogQueue = updaterLogQueue
+		.then(async () => {
+			if (!updaterLogDirEnsured) {
+				await fsp.mkdir(path.dirname(UPDATER_LOG_PATH), { recursive: true });
+				updaterLogDirEnsured = true;
+			}
+			const stat = await fsp.stat(UPDATER_LOG_PATH).catch(() => null);
+			if (stat && stat.size > MAX_UPDATER_LOG_BYTES) {
+				await fsp.writeFile(UPDATER_LOG_PATH, line, "utf8");
+			} else {
+				await fsp.appendFile(UPDATER_LOG_PATH, line, "utf8");
+			}
+		})
+		.catch((logError) => {
+			console.error("Failed to write updater log:", logError);
+		});
 }
 
 function configureUpdateFeed() {

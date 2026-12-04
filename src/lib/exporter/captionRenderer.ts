@@ -17,7 +17,7 @@ import { drawSquircleOnCanvas } from "@/lib/geometry/squircle";
 
 /** Draw the active caption using the same typography and timing as preview. */
 export function renderCaptions(
-	ctx: CanvasRenderingContext2D,
+	ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D,
 	cues: CaptionCue[],
 	settings: AutoCaptionSettings,
 	width: number,
