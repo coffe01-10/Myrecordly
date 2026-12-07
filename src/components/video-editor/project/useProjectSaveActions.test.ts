@@ -9,7 +9,12 @@ vi.mock("react", async (importOriginal) => ({
 	useCallback: (callback: unknown) => callback,
 	useEffect: vi.fn(),
 	useLayoutEffect: (effect: () => void) => effect(),
-	useRef: (current: unknown) => (hooks.refs[hooks.cursor++] ??= { current }),
+	useRef: (current: unknown) => {
+		const index = hooks.cursor++;
+		const ref = hooks.refs[index] ?? { current };
+		hooks.refs[index] = ref;
+		return ref;
+	},
 }));
 vi.mock("@/components/ui/toast", () => ({ toast: { error: vi.fn(), warning: vi.fn() } }));
 vi.mock("@/contexts/I18nContext", () => ({

@@ -457,7 +457,7 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 		);
 		const clipRegionsRef = useRef(clipRegions);
 		const clipPlaybackRef = useRef<ReturnType<typeof createClipPlayback> | null>(null);
-		const applyClipVolumeRef = useRef<(clip: ClipRegion | null) => void>(() => {});
+		const applyClipVolumeRef = useRef<((clip: ClipRegion | null) => void) | null>(null);
 		const onPlaybackErrorRef = useRef(onError);
 		const timelineTimeRef = useRef(timelineTime);
 		const playbackCommands = useMemo(
@@ -1975,7 +1975,7 @@ const VideoPlayback = forwardRef<VideoPlaybackRef, VideoPlaybackProps>(
 			const transport = createClipPlayback({
 				video,
 				getClips: () => clipRegionsRef.current,
-				onClipChange: (clip) => applyClipVolumeRef.current(clip),
+				onClipChange: (clip) => applyClipVolumeRef.current?.(clip),
 				onSourceSeek: (reason) => {
 					preserveCameraAcrossCut = reason === "cut";
 				},
